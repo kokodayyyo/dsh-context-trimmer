@@ -7,7 +7,7 @@
 - 面板的每个按钮都由 **Host 亲自预判**；不可能点的按钮会禁用并在 tooltip 里说明原因。
 - 支持 fork / 子会话，也支持「刚被自动压缩过」的会话。
 
-当前版本 `2.1.0`，Host 构建号 `b17-structured-identity`。
+当前版本 `2.2.0`，Host 构建号 `b18-atomic-batch`。
 
 ---
 
@@ -21,6 +21,8 @@
 
 ## 安装
 
+要求 **DSH ≥ 0.2.2**：本插件依赖 `session.append(events[])` 的原子批写，以及 `compaction/start|summary|end` + `compact-checkpoint` 这套契约。更早的 0.1.x 没有数组批写，写入会直接失败（不会写坏日志）。
+
 | 文件 | 作用 |
 | --- | --- |
 | `index.js` | Host 半部分：注册 `/trim_context`，写 surface 压缩事务 |
@@ -32,8 +34,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b17-structured-identity`
-2. 面板头部徽章 → `全量 · b17-structured-identity`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b18-atomic-batch`
+2. 面板头部徽章 → `全量 · b18-atomic-batch`
 
 ---
 
@@ -90,7 +92,7 @@
 
 ```
 compaction/start    { compactionId, sourceCommandId, turn: null | N }
-compaction/summary  { compactionId, summary: [{type:'text', text:'[context-trimmer v1 mode=… label=…] …'}],
+compaction/summary  { compactionId, summary: [{type:'text', text:'…'}],
                       shadowedRange: {start, end}, shadowedSeqs: [...],
                       shadowedTokenCount, provider, model,
                       trimmer: { mode, label, userSeq } }
@@ -102,14 +104,16 @@ compaction/end      { compactionId, turn }
 
 为什么是这个形状：
 
-1. **`@deepseek-ai/dsh-compaction` 的实时不变量会校验每次 append**：括号不能嵌套、`turn` 必须与打开的 turn 一致、`shadowedSeqs` 必须等于当时表面的那一段、检查点必须落在匹配事务里、失败必须写 `error` 的 end。写错立刻失败，而不是留在日志里等重启时炸。
-2. **token 计量与聊天渲染都认它**：`shadowedTokenCount` 让占用统计正确。
-3. **身份只认结构化字段**：`summary.trimmer`。摘要正文由模型生成（后续压缩可能复述它，提示注入也能塑造它），所以「能不能折叠 / 能不能 repair」只由 `trimmer` 决定，正文一律不参与安全判断。若将来某个校验器丢掉了这个附加字段，保守结果是本插件自己的检查点被当成外部——那一轮不可修剪，而不是护栏悄悄放宽。
-4. **与真实 compaction 互斥**：日志里有未闭合的 `compaction/start` 时本插件拒绝写入；`repair` 只肯闭合「summary 带结构化 `trimmer` 标记」的事务（不要求检查点已写入——检查点写失败正是它要救的状态）。
-5. **外部检查点是边界**：本插件不认识的 `compact-checkpoint`（自动压缩留下的）不属于任何一轮，也不会被并进下一轮——所以「刚压缩完的会话」里第一轮仍然可以删除/修剪。
-6. **失败也收尾**：`compaction/end`（成功的那条）同样在 try 内；任何一步抛错都会补一条带 `error` 的 end，括号不会悬挂。
+1. **四条事件一次原子批写**：`session.append([start, summary, checkpoint, end])`。批写会先在隔离的 surface fold 上校验全部成员，再一起落盘——任一条被拒，日志与表面都不动。所以不存在「写了一半的事务」，也就不需要事后修补。
+2. **校验发生在两处，且不对称**：写入时（`dsh-session`）只查表面元数据是否可折叠——`replace` 端点必须已存在且更早、`sourceEventSeqs` 必须覆盖每一个被遮蔽的节点。**括号是否嵌套、`turn` 是否等于打开的轮次、成功 end 前是否已有 summary、检查点是否落在自己的事务里，这些只在恢复时（`dsh-session-format-v3-to-v4`）校验。**（0.2.x 起如此；更早的 `@deepseek-ai/dsh-compaction` 曾用 `lib/types/invariant.js` 在每次 append 上做全量校验，那个文件已经不存在了。）
+3. **token 计量与聊天渲染都认它**：`shadowedTokenCount` 让占用统计正确。
+4. **身份只认结构化字段**：`summary.trimmer`。摘要正文由模型生成（后续压缩可能复述它，提示注入也能塑造它），所以「能不能折叠 / 能不能 repair」只由 `trimmer` 与 `command/run` 决定，正文一律不参与安全判断。
+5. **与真实 compaction 互斥**：日志里有未闭合的 `compaction/start` 时本插件拒绝写入；`repair` 只肯闭合「summary 带结构化 `trimmer`」或「`sourceCommandId` 指向一条 `/trim_context` 的 `command/run`」的事务——后者让「`start` 落地、summary 没写成」这种最坏情况也能救。
+6. **外部检查点是边界**：本插件不认识的 `compact-checkpoint`（自动压缩留下的）不属于任何一轮，也不会被并进下一轮——所以「刚压缩完的会话」里第一轮仍然可以删除/修剪。
 
 坐标系只有一个：**替换事件的 `seq` 在日志尾部、位置却在表面中间**，所以所有范围都按 `session.surface.nodes` 的**下标**计算，只在两端换回 seq；`shadowedSeqs` 就是那段的切片。
+
+> `compaction/start.turn` 是**括号的归属**（必须等于当时打开的轮次，空闲时为 `null`），不是「我修的是第几轮」——后者只看 `summary.trimmer.label`。自动压缩在同一前提下压更早的区段，语义与此一致。
 
 ### 兼容旧数据
 
@@ -156,12 +160,12 @@ compaction/end      { compactionId, turn }
 
 | 现象 | 处理 |
 | --- | --- |
-| 头部显示 `本地` / `窗口内` 而不是 `全量 · b17-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
+| 头部显示 `本地` / `窗口内` 而不是 `全量 · b18-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
 | 警告「命令已发送，但…上下文表面没有变化」 | 看它下面有没有「Host 拒绝了本次操作：…」，那才是真实原因 |
-| 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是本插件失败遗留，执行 `{"action":"repair"}` |
+| 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b17-structured-identity` | 对应的半部分还是旧代码：重装并重启 |
+| 头部的 build 号不是 `b18-atomic-batch` | 对应的半部分还是旧代码：重装并重启 |
 | 「右上角的占用圈」没变 | 上下文占用在**下次发送消息后**才重算 |
 
 ---
@@ -179,20 +183,29 @@ locale/*.json        元数据
 ### 测试
 
 ```bash
-npm test                                       # node test-synthetic.mjs
-TRIMMER_LOG=<session.v4.jsonl.zstd> npm test    # 额外回放真实会话并执行一次修剪
+npm test                                        # 合成用例 + 真实模块（装了才有）
+TRIMMER_LOG=<session.v4.jsonl.zstd> npm test     # 额外回放一个真实会话并执行一次修剪
+DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 ```
 
-内置的 `FakeSession` 复刻 `dsh-session` 的 surface fold **以及** `dsh-compaction` 的实时不变量（括号、owner、`shadowedSeqs` 必须是当前表面切片、检查点必须落在匹配事务里、失败必须写 error end）。35 个用例覆盖：
+两套测试各有分工，不要用一个代替另一个：
 
-- 三个动作的事务形状、字段、配对完整性，以及失败时的 error end；
-- **外部压缩检查点是边界**：不被并入下一轮、不被折叠、前一轮仍可操作；压缩后遗留的 retained tail 不被误算进下一轮；
+- **`test-synthetic.mjs`（39 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
+  **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
+- **`test-real.mjs`（7 例）**直接 import 真实的 `@deepseek-ai/dsh-session` 与 `dsh-session-format-v3-to-v4`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
+
+首选的 `DSH_MODULES` 来源：把安装目录里的 `node_modules`（`D:\DSH\resources\app.asar` 解包后那一份）指过来即可。
+
+覆盖重点：
+
+- 三个动作的事务形状、字段、配对完整性；成功写一律通过 `assertRestorable`；失败写**一个字都不落**（不是「补一条 error end」）；
+- **外部压缩检查点是边界**：不被并入下一轮、不被折叠、前一轮仍可操作；压缩后遗留的 retained tail 不被误算进下一轮；文本冒充标签不会获得所有权；
 - 修剪后保留真实 assistant 回答、删除/修剪互不阻塞；
 - 进行中 / 已结束但工具未返回 / 跨提问扩张 / 未闭合括号 / 持久注入二次确认；
+- `repair`：能关自己开的孤儿括号（凭 `trimmer` 或 `command/run`），关不了别人的；
 - fork 继承前缀的统计与修剪；
-- 面板与 Host 对同一日志（含外部检查点）**逐字段一致**；
-- 成功判据（trim / strip / delete）；命令 id 与 provider/model 路由；token meter 路径；`repair`（含检查点没写成的场景）；命令卡只折叠 JSON、保留 `list` 的多行报告；文本冒充标签不会获得所有权；
-- `reasoning` 不进入预览或折叠结果。
+- 面板与 Host 对同一日志（含外部检查点）逐字段一致；Host 的 JSON 转储**不含对话正文**；
+- 成功判据（trim / strip / delete）；命令 id 与 provider/model 路由；token meter 路径；命令卡只折叠 JSON、保留 `list` 的多行报告。
 
 ### 接口契约
 
@@ -201,7 +214,7 @@ TRIMMER_LOG=<session.v4.jsonl.zstd> npm test    # 额外回放真实会话并执
 | Host | `commands`、`sessions`（`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}` |
 | Web | `slots`、`remote` | `sidebar.right.pane.tab` / `.title`、`conversation.input.right`、`conversation.composer.dock`、`conversation.chat.commandview`，以及 `ctx.inject(['sidebarRight','sidebarRightTabs'])` |
 
-改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是一个完整的压缩事务**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。
+改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是四条事件的一次批写**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。
 
 ---
 
@@ -211,6 +224,7 @@ TRIMMER_LOG=<session.v4.jsonl.zstd> npm test    # 额外回放真实会话并执
 - 只把 `source.kind === 'user'` 的 message 当作提问边界。
 - 一轮内的 `reasoning` 不保留；没有纯文本回答的轮次会得到一个占位说明。
 - 折叠后不会立刻重算上下文占用，需等下一次发送。
-- **面板数据通道**：每次刷新/操作仍会通过 `command/done` 的文本携带一次完整行数据（1000 轮约 485KB），因而会写进会话日志。已在聊天区用 `conversation.chat.commandview` 把 **JSON 数据**折叠成一行（`list` 的多行报告仍原样显示），但真正的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
-- 文件体量：`index.js` ~1500 行、`client.js` ~1780 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
+- **面板数据通道**：每次刷新仍会通过 `command/done` 的文本携带一次结构化行数据（不含对话正文；1000 轮约 200KB），因而会写进会话日志。彻底的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
+- 面板里的问答预览来自**已加载的窗口**；窗口之外的轮次只显示结构性信息（轮次号、工具调用数、注入条数）。这是为了避免把对话正文复制进命令日志。
+- 文件体量：`index.js` ~1500 行、`client.js` ~1790 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。

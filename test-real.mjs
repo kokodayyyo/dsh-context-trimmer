@@ -1,0 +1,298 @@
+/**
+ * Regression against the REAL harness modules.
+ *
+ * `test-synthetic.mjs` proves the plugin's own logic is self-consistent; it
+ * cannot prove that what the plugin writes is legal for the installed DSH. This
+ * file closes that gap the only honest way: it drives the plugin against a real
+ * `@deepseek-ai/dsh-session` Session and then asks the real format decoder and
+ * `restoreReleasedV4Artifact` whether the session would open again.
+ *
+ * The DSH packages are not vendored in this repo, so the test is opt-in:
+ *
+ *   DSH_MODULES=C:\path\to\node_modules node test-real.mjs
+ *
+ * (any directory that contains `@deepseek-ai/dsh-session` and
+ * `@deepseek-ai/dsh-session-format-v3-to-v4` will do). Without it the test
+ * prints SKIP and exits 0 so `npm test` stays green on a bare checkout.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function candidates() {
+  const list = [];
+  if (process.env.DSH_MODULES) list.push(process.env.DSH_MODULES);
+  list.push(path.join(HERE, 'node_modules'));
+  // The reviewer/extractor runtime, when this checkout is being verified locally.
+  list.push(path.join(process.env.TEMP || '/tmp', 'dsh-review2', 'rt', 'node_modules'));
+  return list;
+}
+
+function findModules() {
+  for (const root of candidates()) {
+    const session = path.join(root, '@deepseek-ai', 'dsh-session', 'lib', 'index.js');
+    const format = path.join(root, '@deepseek-ai', 'dsh-session-format-v3-to-v4', 'lib', 'index.js');
+    if (fs.existsSync(session) && fs.existsSync(format)) return { root, session, format };
+  }
+  return null;
+}
+
+const found = findModules();
+if (!found) {
+  console.log('SKIP  real-harness regression: DSH modules not found.');
+  console.log('      set DSH_MODULES to a node_modules directory that contains');
+  console.log('      @deepseek-ai/dsh-session and @deepseek-ai/dsh-session-format-v3-to-v4');
+  process.exit(0);
+}
+
+const dsh = await import(pathToFileURL(found.session).href);
+const format = await import(pathToFileURL(found.format).href);
+const { Session } = dsh;
+const { releasedV4SessionFormatCodec, restoreReleasedV4Artifact } = format;
+
+const pluginMod = await import(pathToFileURL(path.join(HERE, 'index.js')).href);
+
+const HEADER = {
+  version: 4, id: 'real-test', createdAt: 1, isSeeded: false, delegationDepth: 0,
+};
+
+/** Would the harness open this log again? Returns null on success. */
+function restoreError(events) {
+  try {
+    const rows = events.map((ev) => releasedV4SessionFormatCodec.encodeEvent(JSON.parse(JSON.stringify(ev))));
+    restoreReleasedV4Artifact({ header: HEADER, inheritedEventCount: 0, events: rows }, dsh.KNOWN_SESSION_EVENT_TYPES);
+    return null;
+  } catch (error) {
+    return error && error.message ? error.message : String(error);
+  }
+}
+
+let n = 0;
+const userId = () => `u${(n += 1)}`;
+const asstId = () => `a${(n += 1)}`;
+
+function buildSession() {
+  const session = Session.create('real-test', []);
+  session.append('turn/start', { turn: 1 });
+  session.append('step/start', { turn: 1, step: 1 });
+  session.append('system/message', {
+    turn: 1, step: 1,
+    message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'S' }], source: { kind: 'system-prompt' } },
+  }, { surfaceOp: 'append' });
+  session.append('user/message', {
+    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q1' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: {
+      id: asstId(), role: 'assistant',
+      content: [{ type: 'text', text: 'reading' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{}' });
+  session.append('tool/result', {
+    turn: 1, step: 1,
+    message: { id: 'r1', role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'FILE' }], source: { kind: 'tool', callId: 'c1' } },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A1' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn: 1, step: 1 });
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  session.append('turn/start', { turn: 2 });
+  session.append('step/start', { turn: 2, step: 1 });
+  session.append('user/message', {
+    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q2' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 2, step: 1, stream: [],
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A2' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn: 2, step: 1 });
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  return session;
+}
+
+function harness(session) {
+  let handler = null;
+  const ctx = {
+    get: () => undefined,
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+    sessions: { get: () => session },
+    commands: { register: (def) => { handler = def.handler; return () => {}; } },
+  };
+  pluginMod.apply(ctx);
+  assert.ok(handler, 'the plugin must register a command handler');
+  const invoke = (payload, commandId = 'cmd-real') => handler({
+    agent: { id: session.id },
+    commandId,
+    rawInput: JSON.stringify(payload),
+    attachments: [],
+    signal: new AbortController().signal,
+  });
+  return { invoke };
+}
+
+const results = [];
+function test(name, fn) {
+  try {
+    fn();
+    results.push(true);
+    console.log(`ok   ${name}`);
+  } catch (error) {
+    results.push(false);
+    console.error(`FAIL ${name}\n     ${error && error.message ? error.message : error}`);
+  }
+}
+
+test('the baseline session restores cleanly', () => {
+  const session = buildSession();
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+});
+
+test('trim writes a transaction the real restore accepts', () => {
+  const session = buildSession();
+  const { invoke } = harness(session);
+  const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  const target = rows.find((r) => r.canTrim);
+  assert.ok(target, 'a trimmable row must exist');
+  const res = invoke({ action: 'trim_tools', userSeq: target.userSeq });
+  assert.equal(res.kind, 'success', res.text);
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+
+  // The written shape keeps the structured identity and prices the span.
+  const summary = [...session.snapshotEvents()].find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.mode, 'trim');
+  assert.equal(summary.data.trimmer.label, target.label);
+  assert.equal(summary.data.shadowedSeqs.length > 0, true);
+  assert.equal(Number.isSafeInteger(summary.data.shadowedTokenCount), true);
+  assert.equal(summary.data.provider, 'unknown');
+  assert.equal(summary.data.model, 'unknown');
+});
+
+test('delete writes a transaction the real restore accepts', () => {
+  const session = buildSession();
+  const { invoke } = harness(session);
+  const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  const target = rows.find((r) => r.canDelete);
+  const res = invoke({ action: 'delete_turn', userSeq: target.userSeq });
+  assert.equal(res.kind, 'success', res.text);
+  assert.equal(restoreError([...session.snapshotEvents()]), null);
+});
+
+test('a rejected batch member leaves the plugin usable and the log untouched', () => {
+  const session = buildSession();
+  const { invoke } = harness(session);
+  const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  const target = rows.find((r) => r.canTrim);
+
+  const seqBefore = session.seq;
+  const nodesBefore = [...session.surface.nodes];
+  const realAppend = session.append.bind(session);
+  session.append = (input, ...rest) => {
+    if (Array.isArray(input)) throw new Error('synthetic batch rejection');
+    return realAppend(input, ...rest);
+  };
+  const res = invoke({ action: 'trim_tools', userSeq: target.userSeq });
+  session.append = realAppend;
+
+  assert.equal(res.kind, 'error');
+  assert.match(res.text, /synthetic batch rejection/);
+  assert.equal(session.seq, seqBefore, 'a refused batch must not advance the log');
+  assert.deepEqual([...session.surface.nodes], nodesBefore, 'the surface must be unchanged');
+  assert.equal([...session.snapshotEvents()].some((e) => e.type === 'compaction/start'), false,
+    'no half-written bracket');
+
+  // The session is not poisoned: the next attempt works and restores.
+  const again = invoke({ action: 'trim_tools', userSeq: target.userSeq });
+  assert.equal(again.kind, 'success', again.text);
+  assert.equal(restoreError([...session.snapshotEvents()]), null);
+});
+
+test('the plugin submits exactly one four-event batch', () => {
+  const session = buildSession();
+  const { invoke } = harness(session);
+  const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  const target = rows.find((r) => r.canTrim);
+
+  const calls = [];
+  const realAppend = session.append.bind(session);
+  session.append = (input, ...rest) => {
+    calls.push(Array.isArray(input) ? { batch: input.map(([type]) => type) } : { single: input });
+    return realAppend(input, ...rest);
+  };
+  const res = invoke({ action: 'trim_tools', userSeq: target.userSeq });
+  session.append = realAppend;
+  assert.equal(res.kind, 'success', res.text);
+  assert.deepEqual(calls.map((c) => c.batch || c.single), [[
+    'compaction/start', 'compaction/summary', 'user/message', 'compaction/end',
+  ]], 'one atomic batch, no separate lifecycle appends');
+});
+
+test('a rejected batch member leaves the log and the surface untouched', () => {
+  // The property the plugin depends on: `Session.append([...])` validates the
+  // whole batch against an isolated fold before committing anything.
+  const session = buildSession();
+  const nodes = [...session.surface.nodes];
+  const seq = session.seq;
+  const shadowed = nodes.slice(2, 4); // assistant tool-call + its result
+  let error = null;
+  try {
+    session.append([
+      ['compaction/start', { compactionId: 'atomic-1', turn: null }],
+      ['compaction/summary', {
+        compactionId: 'atomic-1',
+        summary: [{ type: 'text', text: 'x' }],
+        shadowedRange: { start: shadowed[0], end: shadowed[1] },
+        shadowedSeqs: shadowed,
+        shadowedTokenCount: 1,
+        provider: 'p', model: 'm',
+      }],
+      // Deliberately incomplete citation: the checkpoint must be refused.
+      ['user/message', {
+        id: 'atomic-cp', role: 'user', content: [{ type: 'text', text: 'x' }],
+        source: { kind: 'compact-checkpoint', compactionId: 'atomic-1' },
+      }, {
+        surfaceOp: { op: 'replace', startSeq: shadowed[0], endSeq: shadowed[1] },
+        sourceEventSeqs: [shadowed[0]],
+      }],
+      ['compaction/end', { compactionId: 'atomic-1', turn: null }],
+    ]);
+  } catch (err) {
+    error = err;
+  }
+  assert.ok(error, 'the batch must be refused');
+  assert.match(String(error.message), /sourceEventSeqs must include every shadowed surface node/);
+  assert.equal(session.seq, seq, 'seq must not advance');
+  assert.deepEqual([...session.surface.nodes], nodes, 'the surface must not change');
+  assert.equal([...session.snapshotEvents()].some((e) => e.type === 'compaction/start'), false,
+    'no orphan bracket may be left behind');
+});
+
+test('a nested bracket is accepted live but refused at restore (documents the real gap)', () => {
+  const session = buildSession();
+  let liveError = null;
+  try {
+    session.append([
+      ['compaction/start', { compactionId: 'nested-1', turn: null }],
+      ['compaction/start', { compactionId: 'nested-2', turn: null }],
+      ['compaction/end', { compactionId: 'nested-2', turn: null }],
+      ['compaction/end', { compactionId: 'nested-1', turn: null }],
+    ]);
+  } catch (error) {
+    liveError = error;
+  }
+  assert.equal(liveError, null, 'live append does not police brackets in 0.2.x');
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.match(String(err), /overlaps an open compaction/);
+});
+
+console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
+if (results.some((ok) => !ok)) process.exit(1);

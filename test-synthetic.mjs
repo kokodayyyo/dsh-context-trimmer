@@ -67,7 +67,13 @@ class FakeSession {
   ownEvents() { return this.log.slice(this.inherited); }
   snapshotEvents(from = 0, toExclusive = this.seq) { return this.log.slice(from, toExclusive); }
 
-  /** Track the turn / compaction cursors the real invariant derives from the log. */
+  /**
+   * Track the turn / compaction cursors this bench asserts on.
+   *
+   * The harness does NOT derive these from the log at append time any more —
+   * bracket rules live in the restore path (see `assertRestorable`). The bench
+   * still needs them so a test can assert "the bracket is closed".
+   */
   track(ev) {
     if (ev.type === 'turn/start') this.openTurn = ev.data.turn;
     else if (ev.type === 'turn/end') this.openTurn = null;
@@ -86,74 +92,23 @@ class FakeSession {
   }
 
   /**
-   * The compaction invariants `@deepseek-ai/dsh-compaction` enforces on every
-   * append (`dsh-compaction/lib/types/invariant.js`): brackets, ownership, and
-   * the exact shadowed surface span.
+   * Validate one append the way the harness does AT WRITE TIME (DSH 0.2.x).
+   *
+   * Live validation is deliberately shallow: the surface metadata must be
+   * structurally usable (replace endpoints already exist and are earlier,
+   * `sourceEventSeqs` cites every shadowed node) and the message envelope must be
+   * well formed. Compaction bracket rules — overlap, owner turn, summary
+   * uniqueness, checkpoint ownership — are NOT checked here; they run when a
+   * session is restored (`assertRestorable` below). Building them into append
+   * would hide exactly the "live accepts, restore rejects" class of bug.
    */
-  checkCompaction(type, data, opts) {
-    if ((type === 'turn/start' || type === 'turn/end') && this.compaction) {
-      throw new Error(`${type} crosses an open compaction`);
-    }
-    if (type === 'compaction/start') {
-      if (this.compaction) throw new Error('compaction/start overlaps an open compaction');
-      const turn = data.turn === undefined ? null : data.turn;
-      if (turn === null) {
-        if (this.openTurn !== null) throw new Error('standalone compaction with an open turn');
-      } else if (turn !== this.openTurn) {
-        throw new Error('compaction/start does not match the open turn');
-      }
-      return;
-    }
-    if (type === 'compaction/summary') {
-      if (!this.compaction) throw new Error('compaction/summary has no matching compaction/start');
-      if (data.compactionId !== this.compaction.id) throw new Error('compaction/summary id mismatch');
-      if (data.sourceCommandId !== this.compaction.sourceCommandId) throw new Error('compaction/summary sourceCommandId mismatch');
-      if (this.compaction.summarized) throw new Error('compaction/summary repeats');
-      const range = data.shadowedRange || {};
-      const start = this.nodes.indexOf(range.start);
-      const end = this.nodes.indexOf(range.end);
-      if (start < 0 || end < start) throw new Error('compaction/summary shadowedRange is not a current surface span');
-      const slice = this.nodes.slice(start, end + 1);
-      if (JSON.stringify(slice) !== JSON.stringify(data.shadowedSeqs)) {
-        throw new Error('compaction/summary shadowedSeqs must list every node in the current span');
-      }
-      if (!Number.isSafeInteger(data.shadowedTokenCount) || data.shadowedTokenCount < 0) {
-        throw new Error('compaction/summary shadowedTokenCount must be a non-negative integer');
-      }
-      return;
-    }
-    if (type === 'compaction/end') {
-      if (!this.compaction) throw new Error('compaction/end has no matching compaction/start');
-      if (data.compactionId !== this.compaction.id) throw new Error('compaction/end id mismatch');
-      if (data.turn !== this.compaction.turn) throw new Error('compaction/end changes its owner turn');
-      if (data.error === undefined && !this.compaction.summarized) {
-        throw new Error('successful compaction/end requires one summary');
-      }
-      return;
-    }
-    const source = data && data.source;
-    if (
-      SURFACE_TYPES.has(type) &&
-      source && source.kind === 'compact-checkpoint' &&
-      opts && opts.surfaceOp !== 'append'
-    ) {
-      if (!this.compaction) throw new Error('compaction checkpoint has no matching compaction/start');
-      if (source.compactionId !== this.compaction.id) throw new Error('compaction checkpoint id mismatch');
-      if (source.sourceCommandId !== this.compaction.sourceCommandId) {
-        throw new Error('compaction checkpoint sourceCommandId mismatch');
-      }
-    }
-  }
-
-  append(type, data, opts) {
+  prepare(type, data, opts) {
     const op = opts && opts.surfaceOp;
     const raw = opts && opts.sourceEventSeqs;
     if (SURFACE_TYPES.has(type) && op === undefined) {
       throw new Error(`${type} is surface-eligible and requires a surfaceOp marker`);
     }
     const seq = this.log.length;
-
-    this.checkCompaction(type, data, opts);
 
     if (op !== undefined && op !== 'append') {
       if (op.startSeq >= seq || op.endSeq >= seq) {
@@ -194,7 +149,7 @@ class FakeSession {
       if (!Array.isArray(message.content)) throw new Error(`${type} message has invalid content`);
     }
 
-    const ev = {
+    return {
       type,
       seq,
       time: Date.now(),
@@ -202,11 +157,116 @@ class FakeSession {
       ...(op === undefined ? {} : { surfaceOp: op }),
       ...(raw === undefined ? {} : { sourceEventSeqs: raw }),
     };
+  }
+
+  /** Commit one prepared event and fold it into the surface. */
+  commit(ev) {
     this.log.push(ev);
     this.rebuild();
     this.track(ev);
     return ev;
   }
+
+  /**
+   * Append one event, or a whole batch.
+   *
+   * The batch form is atomic, like `Session.append([...])`: every member is
+   * prepared against the running state and any rejection rolls the log, the
+   * surface and the cursors back to where they were.
+   */
+  append(type, data, opts) {
+    if (typeof type !== 'string') return this.appendBatch(type);
+    return this.commit(this.prepare(type, data, opts));
+  }
+
+  appendBatch(inputs) {
+    const savedLog = this.log.slice();
+    const savedNodes = this.nodes.slice();
+    const savedTurn = this.openTurn;
+    const savedCompaction = this.compaction;
+    const created = [];
+    try {
+      for (const item of inputs) {
+        if (!Array.isArray(item)) throw new Error('session batch member must be [type, data, opts?]');
+        const [type, data, opts] = item;
+        created.push(this.commit(this.prepare(type, data, opts)));
+      }
+    } catch (error) {
+      this.log = savedLog;
+      this.nodes = savedNodes;
+      this.openTurn = savedTurn;
+      this.compaction = savedCompaction;
+      throw error;
+    }
+    return created;
+  }
+}
+
+/**
+ * Restore-time rules, mirrored from `@deepseek-ai/dsh-session-format-v3-to-v4`.
+ *
+ * These are NOT append-time rules: in DSH 0.2.x a session accepts a nested
+ * bracket, a crossing `turn/start` or a checkpoint without its bracket live, and
+ * only refuses them when the log is restored. Tests that care about "would this
+ * session open again" must call this; tests that care about "would this write be
+ * accepted now" must not.
+ */
+function assertRestorable(events) {
+  let open = null;
+  let turn = null;
+  const surface = [];
+  const orphanCompactions = new Set();
+  for (const ev of events) {
+    const data = ev.data || {};
+    if (ev.type === 'turn/start') {
+      if (open !== null && !orphanCompactions.has(open.seq)) {
+        throw new Error('turn/start crosses an open compaction');
+      }
+      turn = data.turn;
+    } else if (ev.type === 'turn/end') {
+      if (open !== null && !orphanCompactions.has(open.seq)) {
+        throw new Error('turn/end crosses an open compaction');
+      }
+      turn = null;
+    } else if (ev.type === 'session/end-seed') {
+      if (open !== null) orphanCompactions.add(open.seq);
+    } else if (ev.type === 'compaction/start') {
+      if (open !== null) throw new Error('compaction/start overlaps an open compaction');
+      const owner = data.turn === undefined || data.turn === null ? null : data.turn;
+      if (owner !== turn) throw new Error('compaction/start does not match the open turn');
+      open = { id: data.compactionId, command: data.sourceCommandId, turn: owner, seq: ev.seq, summarized: false };
+      continue;
+    } else if (ev.type === 'compaction/summary' || ev.type === 'compaction/end') {
+      if (open === null || open.id !== data.compactionId || open.command !== data.sourceCommandId) {
+        throw new Error(`${ev.type} has no matching compaction/start`);
+      }
+      if (open.turn !== turn) throw new Error(`${ev.type} does not match the open turn`);
+      if (ev.type === 'compaction/summary') {
+        if (open.summarized) throw new Error('compaction/summary repeats');
+        open.summarized = true;
+      } else {
+        if (data.turn !== open.turn) throw new Error('compaction/end changes its owner turn');
+        if (data.error === undefined && !open.summarized) throw new Error('successful compaction/end requires one summary');
+        open = null;
+      }
+    }
+
+    // Surface fold, with the restore-time span rules.
+    if (ev.surfaceOp === 'append' || ev.surfaceOp === undefined) {
+      if (SURFACE_TYPES.has(ev.type)) surface.push(ev.seq);
+    } else if (ev.surfaceOp && ev.surfaceOp.op === 'replace') {
+      const start = surface.indexOf(ev.surfaceOp.startSeq);
+      const end = surface.indexOf(ev.surfaceOp.endSeq);
+      if (start < 0 || end < start) throw new Error(`${ev.type} shadowedRange is not a current surface span`);
+      const shadowed = surface.slice(start, end + 1);
+      const cited = Array.isArray(ev.sourceEventSeqs) ? ev.sourceEventSeqs : [];
+      for (const seq of shadowed) {
+        if (!cited.includes(seq)) throw new Error(`${ev.type} shadowedSeqs do not name the exact current surface span`);
+      }
+      surface.splice(start, end - start + 1, ev.seq);
+    }
+  }
+  return surface;
 }
 
 /**
@@ -449,25 +509,37 @@ await test('trim_tools writes a complete compaction transaction over exactly the
   assert.deepEqual(pairingProblems(session), []);
 });
 
-await test('a failed transaction closes its bracket with an error end-event', () => {
+await test('a failed transaction writes nothing and leaves no open bracket', () => {
   const { session, act } = bench();
-  // Make the checkpoint append itself fail: the bracket must not stay open.
+  // Make the checkpoint member itself fail. Because the four events ship as ONE
+  // atomic batch, the log and the surface must be exactly as they were — no
+  // half-written bracket for `repair` to clean up later.
   const original = session.append.bind(session);
   session.append = (type, data, opts) => {
-    if (type === 'user/message' && data && data.source && data.source.kind === 'compact-checkpoint') {
-      throw new Error('synthetic checkpoint failure');
+    if (typeof type !== 'string') {
+      // Simulate a batch member that the harness rejects after the earlier
+      // members would have been prepared: the batch must still be all-or-nothing.
+      const members = type.map(([t, d, o]) => [t, d, o]);
+      const badIndex = members.findIndex(([t, d]) => t === 'user/message' && d && d.source && d.source.kind === 'compact-checkpoint');
+      if (badIndex >= 0) throw new Error('synthetic checkpoint failure');
+      return original(members);
     }
     return original(type, data, opts);
   };
+  const seqBefore = session.seq;
+  const nodesBefore = session.surface.nodes.join(',');
   const res = act('trim_tools', 1);
   assert.equal(res.kind, 'error');
   assert.match(res.text, /synthetic checkpoint failure/);
+  assert.equal(session.seq, seqBefore, 'no event may land');
+  assert.equal(session.surface.nodes.join(','), nodesBefore, 'the surface must be unchanged');
+  assert.equal(session.log.some((e) => e.type === 'compaction/start'), false, 'no orphan bracket');
+  assert.equal(session.compaction, null);
 
-  const tail = session.log.slice(-2).map((e) => e.type);
-  assert.deepEqual(tail, ['compaction/summary', 'compaction/end']);
-  const end = session.log.at(-1);
-  assert.match(String(end.data.error), /synthetic checkpoint failure/);
-  assert.equal(session.compaction, null, 'the bracket must be closed');
+  // And the next attempt still works: a failed write is not a poisoned session.
+  session.append = original;
+  assert.equal(act('trim_tools', 1).kind, 'success');
+  assertRestorable(session.log);
 });
 
 
@@ -828,8 +900,8 @@ await test('the panel folds the same surface as the Host, row for row', async ()
     injectedEphemeral: r.injectedEphemeral,
     injectedDurable: r.injectedDurable,
     injectedStripped: r.injectedStripped,
-    user: r.user,
-    assistant: r.assistant,
+    // Text is intentionally absent from the Host dump; previews are the panel's
+    // job, assembled from its own window. Compare structure only.
   });
 
   for (const scenario of ['fresh', 'trim', 'delete', 'strip']) {
@@ -940,14 +1012,20 @@ await test('the panel folds a stock checkpoint the same way the Host does', asyn
   const hostRows = JSON.parse(run({ action: 'list_json' }).text).turns;
   const entries = session.log.map((event) => ({ type: 'event', event }));
   const clientRows = plugin.__test.buildTurns(entries).turns;
+  // The Host dump omits conversation text on purpose (it is persisted in the
+  // log); the panel supplies previews from its own window. Compare the shared
+  // structural fields, then assert the omission explicitly.
   const shape = (r) => JSON.stringify({
     label: r.label, userSeq: r.userSeq, startSeq: r.startSeq, endSeq: r.endSeq,
     nodeCount: r.nodeCount, removed: r.removed, running: r.running, trimmed: r.trimmed,
     toolCalls: r.toolCalls, logToolCalls: r.logToolCalls, removedChars: r.removedChars,
     injectedCount: r.injectedCount, injectedEphemeral: r.injectedEphemeral,
     injectedDurable: r.injectedDurable, injectedStripped: r.injectedStripped,
-    user: r.user, assistant: r.assistant,
   });
+  for (const row of hostRows) {
+    assert.equal(row.user, undefined, 'the Host dump must not carry question text');
+    assert.equal(row.assistant, undefined, 'the Host dump must not carry answer text');
+  }
   assert.equal(clientRows.length, hostRows.length);
   for (let i = 0; i < hostRows.length; i += 1) {
     assert.equal(shape(clientRows[i]), shape(hostRows[i]), `row ${i} diverged`);
@@ -1206,7 +1284,7 @@ await test('a foreign checkpoint ends the previous turn and drops stale pending 
   void u4;
 });
 
-await test('an assistant preview shows the answer, not the reasoning block', () => {
+await test('an assistant preview shows the answer, not the reasoning block', async () => {
   // Real shape: one assistant/message carries [reasoning, text]. `textOf` joins
   // both, so a preview built from it would show the model's private reasoning.
   const session = new FakeSession([
@@ -1239,9 +1317,20 @@ await test('an assistant preview shows the answer, not the reasoning block', () 
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
-  const row = JSON.parse(run({ action: 'list_json' }).text).turns[0];
-  assert.equal(row.assistant.includes('THINKING'), false, 'reasoning must not leak into the preview');
-  assert.ok(row.assistant.startsWith('THE VISIBLE ANSWER'), row.assistant);
+  // The preview now comes from the panel's own fold, since the Host dump carries
+  // no conversation text. Both paths must exclude the reasoning block.
+  const plugin = await loadClientPlugin();
+  const entries = session.log.map((event) => ({ type: 'event', event }));
+  const clientRow = plugin.__test.buildTurns(entries).turns[0];
+  assert.equal(clientRow.assistant.includes('THINKING'), false, 'reasoning must not leak into the preview');
+  assert.ok(clientRow.assistant.startsWith('THE VISIBLE ANSWER'), clientRow.assistant);
+  const hostRow = JSON.parse(run({ action: 'list_json' }).text).turns[0];
+  assert.equal(hostRow.assistant, undefined, 'the Host dump must not carry answer text');
+
+  // And the human report keeps the same preview semantics.
+  const human = run({ action: 'list' }).text;
+  assert.equal(human.includes('THINKING INTERNALS'), false, 'reasoning must not reach the report');
+  assert.ok(human.includes('THE VISIBLE ANSWER'), human.slice(0, 400));
 
   // And the trim keeps exactly the text block.
   const res = run({ action: 'trim_tools', userSeq: 1, startSeq: 2, endSeq: 4 });
@@ -1313,6 +1402,97 @@ await test('a spoofed text tag confers no ownership', () => {
   assert.match(repaired.text, /结构化标记/);
 });
 
+await test('repair closes a bracket this plugin opened even if the summary never landed', () => {
+  // The worst failure shape: `compaction/start` landed and everything after it
+  // failed, so there is no summary and no `trimmer`. Ownership is still provable
+  // from the `command/run` record the bracket's `sourceCommandId` points at —
+  // a structured, non-model-controlled channel.
+  const session = new FakeSession([
+    { type: 'system/message', seq: 0, data: { message: { id: 's', role: 'system', content: [{ type: 'text', text: 'S' }], source: { kind: 'system-prompt' } } }, surfaceOp: 'append' },
+    { type: 'user/message', seq: 1, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Q' }], source: { kind: 'user' } }, surfaceOp: 'append' },
+  ]);
+  session.append('command/run', { commandId: 'cmd-7', name: 'trim_context', args: ' {"action":"trim_tools"}', source: { kind: 'user' } });
+  session.append('compaction/start', { compactionId: 'orphan', sourceCommandId: 'cmd-7', turn: null });
+  assert.equal(session.compaction.id, 'orphan');
+
+  let handler = null;
+  mod.apply({
+    commands: { register: (def) => { handler = def.handler; return () => {}; } },
+    sessions: { get: () => session },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+    get: () => undefined,
+  });
+  const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
+  // While the bracket is open every action is refused with the repair hint.
+  assert.match(run({ action: 'delete_turn', userSeq: 1 }).text, /repair|尚未结束/);
+  const res = run({ action: 'repair' });
+  assert.equal(res.kind, 'success', res.text);
+  assert.equal(session.compaction, null);
+  assert.equal(session.log.at(-1).type, 'compaction/end');
+});
+
+await test('a bracket opened by another writer is never closed by repair', () => {
+  const session = new FakeSession([
+    { type: 'system/message', seq: 0, data: { message: { id: 's', role: 'system', content: [{ type: 'text', text: 'S' }], source: { kind: 'system-prompt' } } }, surfaceOp: 'append' },
+  ]);
+  // No command/run record and no trimmer: a stock compaction in flight.
+  session.append('compaction/start', { compactionId: 'stock-open', sourceCommandId: 'cmd-other', turn: null });
+  let handler = null;
+  mod.apply({
+    commands: { register: (def) => { handler = def.handler; return () => {}; } },
+    sessions: { get: () => session },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+    get: () => undefined,
+  });
+  const res = handler({ agent: { id: 's' }, rawInput: JSON.stringify({ action: 'repair' }) });
+  assert.equal(res.kind, 'error', res.text);
+  assert.match(res.text, /拒绝代为关闭/);
+  assert.equal(session.compaction.id, 'stock-open', 'the foreign bracket must stay open');
+});
+
+await test('every successful action leaves a session the restore path would accept', () => {
+  // `assertRestorable` mirrors the 0.2.x restore validator, not the (vacuous)
+  // append path. Every write this plugin makes must satisfy it.
+  for (const action of ['trim_tools', 'delete_turn', 'strip_injected']) {
+    const { session, act } = bench({ injectedMidTurn: action === 'strip_injected' });
+    const res = act(action, 1);
+    assert.equal(res.kind, 'success', `${action}: ${res.text}`);
+    assertRestorable(session.log);
+  }
+});
+
+await test('the four transaction events land adjacently, never interleaved', () => {
+  const { session, act } = bench();
+  const before = session.log.length;
+  assert.equal(act('trim_tools', 1).kind, 'success');
+  const tail = session.log.slice(before).map((e) => e.type);
+  assert.deepEqual(tail, ['compaction/start', 'compaction/summary', 'user/message', 'compaction/end']);
+  // The checkpoint cites the batch's own lifecycle seqs, which only works
+  // because the batch reserves them.
+  const start = session.log[before];
+  const summary = session.log[before + 1];
+  const cp = session.log[before + 2];
+  assert.deepEqual(cp.sourceEventSeqs.slice(0, 2), [start.seq, summary.seq]);
+  assertRestorable(session.log);
+});
+
+await test('the bracket owner is the OPEN turn; trimmer.label names the trimmed turn', () => {
+  // These are two different things, and the harness enforces the first one: a
+  // compaction/start whose `turn` differs from the open turn refuses to restore.
+  // The stock auto-compaction compacts an older span mid-turn under exactly this
+  // rule, so writing the open turn here is the platform-consistent behaviour.
+  const { session, act, row } = bench({ leaveLastTurnOpen: true });
+  const target = row(1);
+  const before = session.log.length;
+  assert.equal(act('trim_tools', 1).kind, 'success');
+  const start = session.log[before];
+  const summary = session.log[before + 1];
+  assert.equal(start.data.turn, 3, 'the bracket belongs to the open turn');
+  assert.equal(summary.data.trimmer.label, 1, 'the identity names the turn that was trimmed');
+  assert.equal(summary.data.trimmer.userSeq, target.userSeq);
+  assertRestorable(session.log);
+});
+
 await test('repair closes an owned bracket even when its checkpoint never landed', () => {
   const session = new FakeSession([
     { type: 'system/message', seq: 0, data: { message: { id: 's', role: 'system', content: [{ type: 'text', text: 'S' }], source: { kind: 'system-prompt' } } }, surfaceOp: 'append' },
@@ -1369,14 +1549,20 @@ await test('the panel mirrors the Host when a checkpoint follows a live turn', a
   const hostRows = JSON.parse(run({ action: 'list_json' }).text).turns;
   const entries = session.log.map((event) => ({ type: 'event', event }));
   const clientRows = plugin.__test.buildTurns(entries).turns;
+  // The Host dump omits conversation text on purpose (it is persisted in the
+  // log); the panel supplies previews from its own window. Compare the shared
+  // structural fields, then assert the omission explicitly.
   const shape = (r) => JSON.stringify({
     label: r.label, userSeq: r.userSeq, startSeq: r.startSeq, endSeq: r.endSeq,
     nodeCount: r.nodeCount, removed: r.removed, running: r.running, trimmed: r.trimmed,
     toolCalls: r.toolCalls, logToolCalls: r.logToolCalls, removedChars: r.removedChars,
     injectedCount: r.injectedCount, injectedEphemeral: r.injectedEphemeral,
     injectedDurable: r.injectedDurable, injectedStripped: r.injectedStripped,
-    user: r.user, assistant: r.assistant,
   });
+  for (const row of hostRows) {
+    assert.equal(row.user, undefined, 'the Host dump must not carry question text');
+    assert.equal(row.assistant, undefined, 'the Host dump must not carry answer text');
+  }
   assert.equal(clientRows.length, hostRows.length);
   for (let i = 0; i < hostRows.length; i += 1) {
     assert.equal(shape(clientRows[i]), shape(hostRows[i]), `row ${i} diverged`);
@@ -1417,11 +1603,12 @@ await test('the command card folds the JSON dump but keeps the human list report
 
 /* ------------------------------------------------- real-session regression */
 // Opt-in: TRIMMER_LOG=<path to session.v4.jsonl.zstd> replays one real session
-// through the real Host half and performs a trim under the compaction
-// invariant. Skipped in CI, where no such file exists.
+// through the real Host half, performs a trim, and asserts the result still
+// satisfies `assertRestorable`. (It does not use the real harness modules; see
+// test-real.mjs for that.) Skipped in CI, where no such file exists.
 const REAL_LOG = process.env.TRIMMER_LOG;
 if (REAL_LOG) {
-  await test('a real session survives a V2 trim under the compaction invariant', async () => {
+  await test('a real session survives a trim and still restores', async () => {
     const fs = await import('node:fs');
     const zlib = await import('node:zlib');
     const buf = fs.readFileSync(REAL_LOG);

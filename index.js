@@ -9,14 +9,22 @@
  * That transaction is the only sanctioned shape for "replace a span of the
  * surface with one node". Because we speak it verbatim:
  *
- *   - `@deepseek-ai/dsh-compaction`'s live invariant validates every append, so a
- *     malformed transaction fails at the write site instead of corrupting a
- *     restored session;
+ *   - the four events ship as ONE atomic `session.append([...])` batch, so a
+ *     rejected member writes nothing at all — no half-open bracket, nothing to
+ *     repair afterwards;
  *   - the token meter prices `shadowedTokenCount`, the chat renders the
  *     checkpoint as a compaction node, and other compaction-aware plugins
  *     recognize (or at least do not choke on) the result;
  *   - a concurrent real compaction is mutually exclusive with ours through the
  *     same open-bracket rule.
+ *
+ * Note the asymmetry of the harness's own validation (0.2.x): the append path
+ * only checks that a replacement's endpoints exist and that `sourceEventSeqs`
+ * cites every shadowed node; the compaction bracket itself — no nesting, owner
+ * turn, one summary, checkpoint inside its own transaction — is enforced when a
+ * session is RESTORED. A malformed transaction can therefore look fine live and
+ * refuse to open later, which is exactly why `writeCheckpoint` never writes a
+ * partial one.
  *
  * Everything below reasons in TWO coordinate systems, and keeping them apart is
  * the whole point of this file:
@@ -45,7 +53,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b17-structured-identity';
+const HOST_BUILD = 'b18-atomic-batch';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -296,7 +304,7 @@ function answerPreview(content, limit) {
  * The compaction transaction currently open in this log, or null.
  *
  * `compaction/start` has no owner once `session/end-seed` marks an inherited
- * cut, mirroring the harness invariant's stale-orphan rule.
+ * cut, mirroring the restore path's stale-orphan rule.
  */
 function openCompaction(log) {
   let open = null;
@@ -898,19 +906,23 @@ function headerRoute(session, log) {
  *
  *   compaction/start   { compactionId, sourceCommandId?, turn }
  *   compaction/summary { compactionId, summary, shadowedRange, shadowedSeqs,
- *                        shadowedTokenCount, trimmer }
+ *                        shadowedTokenCount, provider, model, trimmer }
  *   user/message       source: { kind: 'compact-checkpoint', compactionId, … }
  *                      surfaceOp: replace(start, end)
  *   compaction/end     { compactionId, turn }
  *
- * If the checkpoint cannot be written the bracket is closed with an `error`
- * end-event, which is what the invariant expects of a failed transaction.
+ * The four events go in as ONE `session.append([...])` batch. That matters: the
+ * batch is validated against an isolated surface fold and only then committed, so
+ * a rejected member leaves the log and the surface untouched — there is no
+ * half-written transaction and therefore no dangling `compaction/start` to
+ * recover from. (Since 0.2.x the harness validates the compaction bracket only
+ * when a session is restored, not on append, so a partially written transaction
+ * would be accepted live and rejected on the next open.)
  */
 function writeCheckpoint(ctx, session, opts) {
   // The restore path refuses a checkpoint that shadows the protected system
   // head (`compaction cannot shadow the protected system head`), so never open a
-  // bracket over it. Checked before `compaction/start` so no bracket is left
-  // dangling by the refusal.
+  // bracket over it. Checked before the batch so the refusal writes nothing.
   const surface = surfaceNodes(session);
   if (surface.length > 0 && surface[0] === opts.startSeq) {
     const head = session.eventAt(opts.startSeq);
@@ -926,22 +938,30 @@ function writeCheckpoint(ctx, session, opts) {
     ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
   };
   const route = headerRoute(session, opts.log);
-  const startEvent = session.append('compaction/start', { ...common, turn: opts.turn });
-  try {
-    const summaryEvent = session.append('compaction/summary', {
-      ...common,
-      summary: [{ type: 'text', text: opts.summary }],
-      shadowedRange: { start: opts.startSeq, end: opts.endSeq },
-      shadowedSeqs: opts.shadowed,
-      shadowedTokenCount: shadowedTokens(ctx, session, opts.shadowed, opts.log),
-      ...route,
-      trimmer: {
-        mode: opts.mode,
-        label: opts.label,
-        userSeq: opts.userSeq === undefined ? null : opts.userSeq,
-      },
-    });
-    session.append(
+  // The batch reserves consecutive seqs, so the checkpoint can cite the two
+  // lifecycle events it ships with without guessing.
+  const base = session.seq;
+  const summary = {
+    ...common,
+    summary: [{ type: 'text', text: opts.summary }],
+    shadowedRange: { start: opts.startSeq, end: opts.endSeq },
+    shadowedSeqs: opts.shadowed,
+    shadowedTokenCount: shadowedTokens(ctx, session, opts.shadowed, opts.log),
+    // `provider`/`model` are required by the event type; a session that has not
+    // sent a request yet gets an explicit placeholder rather than an omission.
+    provider: route.provider === undefined ? 'unknown' : route.provider,
+    model: route.model === undefined ? 'unknown' : route.model,
+    trimmer: {
+      mode: opts.mode,
+      label: opts.label,
+      userSeq: opts.userSeq === undefined ? null : opts.userSeq,
+    },
+  };
+
+  session.append([
+    ['compaction/start', { ...common, turn: opts.turn }],
+    ['compaction/summary', summary],
+    [
       'user/message',
       {
         id: globalThis.crypto.randomUUID(),
@@ -953,31 +973,19 @@ function writeCheckpoint(ctx, session, opts) {
         surfaceOp: { op: 'replace', startSeq: opts.startSeq, endSeq: opts.endSeq },
         // The harness requires every shadowed surface node; the two lifecycle
         // seqs are cited for provenance, exactly like the stock compaction.
-        sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...opts.shadowed],
+        sourceEventSeqs: [base, base + 1, ...opts.shadowed],
       },
-    );
-    // The success end lives INSIDE the try: a failing end would otherwise leave
-    // the bracket open forever, blocking every later action.
-    session.append('compaction/end', { ...common, turn: opts.turn });
-  } catch (error) {
-    try {
-      session.append('compaction/end', {
-        ...common,
-        turn: opts.turn,
-        error: error && error.message ? String(error.message) : String(error),
-      });
-    } catch {
-      /* the bracket is already unusable; surface the original failure */
-    }
-    throw error;
-  }
+    ],
+    ['compaction/end', { ...common, turn: opts.turn }],
+  ]);
 }
 
 /** Shared preconditions for every transaction. */
 function transactionBlocker(log) {
   const open = openCompaction(log);
   if (open !== null) {
-    return '另一个压缩事务尚未结束（compaction/start 没有对应的 end），现在写入会让日志进入非法状态。请稍后重试。';
+    return '另一个压缩事务尚未结束（compaction/start 没有对应的 end），现在写入会让日志进入非法状态。' +
+      '若这是本插件上次失败留下的，执行 /trim_context {"action":"repair"} 收尾。';
   }
   return null;
 }
@@ -1374,6 +1382,16 @@ function listTurns(session) {
   return ok(rowLines(rows, nodes));
 }
 
+/**
+ * The panel's data channel.
+ *
+ * Conversation text is deliberately NOT included: the result is persisted as
+ * `command/done.text` in the session log, and copying question/answer text there
+ * would duplicate content the trimmer cannot trim (it only rewrites the surface)
+ * and grow the log on every refresh. The panel already holds the loaded window
+ * and fills previews from it by `userSeq`; `{"action":"list"}` remains the human
+ * report that carries the text.
+ */
 function listTurnsJson(session) {
   const nodes = surfaceNodes(session);
   const log = logEvents(session);
@@ -1381,9 +1399,10 @@ function listTurnsJson(session) {
   const plan = surfacePlan(session);
   const blocked = transactionBlocker(log);
   const ranges = buildUserRanges(log);
-  const rows = groupTurns(session, nodes, log, trims)
-    .map((g) => describeTurn(g, session, log, trims, plan, blocked, ranges));
-  return ok(JSON.stringify({ build: HOST_BUILD, turns: rows, blocked }));
+  const turns = groupTurns(session, nodes, log, trims)
+    .map((g) => describeTurn(g, session, log, trims, plan, blocked, ranges))
+    .map(({ user, assistant, ...rest }) => rest);
+  return ok(JSON.stringify({ build: HOST_BUILD, turns, blocked }));
 }
 
 /**
@@ -1401,10 +1420,22 @@ function repairTransaction(session) {
   if (!open) return ok('没有需要修复的压缩事务。');
 
   const trims = trimmerIndex(log);
-  if (!trims.has(open.compactionId)) {
+  // Ownership has two independent, non-model-controlled proofs:
+  //   - the structured `summary.trimmer` this plugin writes, when the summary
+  //     landed before the failure; and
+  //   - the `command/run` record whose id the bracket carries, which proves the
+  //     bracket was opened by `/trim_context` even if the summary never landed.
+  // Summary text is never consulted: it is model output.
+  const ownedBySummary = trims.has(open.compactionId);
+  const ownedByCommand = typeof open.sourceCommandId === 'string' && log.some(
+    (ev) => ev.type === 'command/run'
+      && (ev.data || {}).commandId === open.sourceCommandId
+      && (ev.data || {}).name === 'trim_context',
+  );
+  if (!ownedBySummary && !ownedByCommand) {
     return fail(
-      `未闭合的事务 ${String(open.compactionId)} 没有本插件的结构化标记（summary.trimmer），` +
-        '拒绝代为关闭。请重启会话或交给压缩插件处理。',
+      `未闭合的事务 ${String(open.compactionId)} 既没有本插件的结构化标记（summary.trimmer），` +
+        '也不是 /trim_context 打开的，拒绝代为关闭。请重启会话或交给压缩插件处理。',
     );
   }
 

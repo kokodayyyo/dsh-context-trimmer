@@ -330,11 +330,14 @@ window.__ModuleLoader__.load({
       const src = (ev.data || {}).source;
       if (src && src.kind === LEGACY_DELETE_KIND) return true;
       if (!src || src.kind !== COMPACT_KIND) return false;
+      // ONLY the structured `trimmer` metadata decides ownership. A checkpoint's
+      // content is model-generated (an auto-compaction may re-summarize our text,
+      // and injection can shape it), so a text prefix must never turn someone
+      // else's summary into our tombstone. A page that holds the checkpoint but
+      // not its summary simply reads as foreign here — the Host, which sees the
+      // whole log, is the one that knows.
       const meta = checkpointMeta(ev, trims);
-      if (meta) return meta.mode === REMOVE_MODE;
-      // A paginated window can hold the checkpoint but not its summary event.
-      // The removal text is unique to this plugin, so it is a safe fallback.
-      return textOf((ev.data || {}).content).trimStart().startsWith('（原第');
+      return Boolean(meta) && meta.mode === REMOVE_MODE;
     }
 
     /** A message the human typed; a user/message of any other kind is not one. */
@@ -1170,7 +1173,21 @@ window.__ModuleLoader__.load({
         run,
       });
       const usingHost = Array.isArray(host.state.turns);
-      const turns = usingHost ? host.state.turns : built.turns;
+      // The Host dump carries no conversation text on purpose (it is persisted as
+      // `command/done.text` in the session log). Previews come from the loaded
+      // window, matched by `userSeq`; a row outside the window simply has none.
+      const turns = React.useMemo(() => {
+        if (!usingHost) return built.turns;
+        const local = new Map();
+        for (const t of built.turns) {
+          if (t && typeof t.userSeq === 'number') local.set(t.userSeq, t);
+        }
+        return host.state.turns.map((row) => {
+          const mine = typeof row.userSeq === 'number' ? local.get(row.userSeq) : undefined;
+          if (!mine) return row;
+          return { ...row, user: row.user || mine.user || '', assistant: row.assistant || mine.assistant || '' };
+        });
+      }, [usingHost, host.state.turns, built.turns]);
 
       // A command reports only "matched", never its own outcome, so success is
       // decided by observing the surface actually change.
