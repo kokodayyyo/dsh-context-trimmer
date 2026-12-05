@@ -397,12 +397,42 @@ const HOST = new URL('./index.js', import.meta.url).href;
 const CLIENT = new URL('./client.js', import.meta.url).href;
 const mod = await import(HOST);
 
+/**
+ * `ctx.inject` stub for the fakes that only exercise the command half.
+ *
+ * Real Cordis resolves the `tools` dependency and hands back a child context;
+ * the stand-in accepts the registration and disposes nothing, so `apply` runs
+ * against these benches unchanged. The tool's own behaviour is covered by
+ * tests that pass a collector instead (see `bench`).
+ */
+const INJECT = (deps, cb) => {
+  if (!Array.isArray(deps) || !deps.includes('tools')) return;
+  cb({
+    tools: { register: () => () => {} },
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+  });
+};
+
 function bench(opts = {}) {
   const session = new FakeSession(buildConversation(opts));
   let handler = null;
+  /** Every tool registration `apply` made, so tests can drive it directly. */
+  const registered = [];
   const ctx = {
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: (deps, cb) => {
+      if (!Array.isArray(deps) || !deps.includes('tools')) return;
+      cb({
+        tools: {
+          register: (def, options) => {
+            registered.push({ def, options });
+            return () => {};
+          },
+        },
+        effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+      });
+    },
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: (name) => (opts.meter && name === 'tokenMeter' ? opts.meter : undefined),
   };
@@ -419,7 +449,23 @@ function bench(opts = {}) {
     assert.ok(t, `no row for label ${label}`);
     return run({ action, userSeq: t.userSeq, startSeq: t.startSeq, endSeq: t.endSeq });
   };
-  return { session, run, dump, row, act };
+  /**
+   * Send one slash command the way the real command service does: `command/run`
+   * first (that row is what `toolEnabled` reads), then the handler.
+   *
+   * `run` stays the raw handler call so the existing benches keep counting only
+   * the events a handler writes.
+   */
+  const command = (payload) => {
+    session.append('command/run', {
+      commandId: `cmd-${session.seq}`,
+      name: 'trim_context',
+      args: JSON.stringify(payload),
+      source: { kind: 'user' },
+    });
+    return run(payload);
+  };
+  return { session, run, command, dump, row, act, registered, tool: registered[0] };
 }
 
 const results = [];
@@ -719,6 +765,7 @@ await test('injected kinds that are not harness snapshots are never "strippable"
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const turns = JSON.parse(handler({ agent: { id: 's' }, rawInput: JSON.stringify({ action: 'list_json' }) }).text).turns;
@@ -758,6 +805,7 @@ await test('a question typed mid-run never drags the previous call into its span
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
@@ -812,6 +860,7 @@ await test('a fork keeps the tool tallies of the history it inherited', () => {
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => forked },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
@@ -1046,6 +1095,7 @@ await test('two separate ephemeral bursts become two transactions, both valid', 
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
@@ -1100,6 +1150,7 @@ await test('a stock compaction before the first surviving question stays a bound
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1135,6 +1186,7 @@ await test('a CLOSED turn with an unanswered call is refused by the unsettled gu
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1169,6 +1221,7 @@ await test('a running turn with nothing to trim still refuses delete', () => {
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1265,6 +1318,7 @@ await test('a foreign checkpoint ends the previous turn and drops stale pending 
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1314,6 +1368,7 @@ await test('an assistant preview shows the answer, not the reasoning block', asy
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
   });
   const run = (payload) => handler({ agent: { id: 's' }, rawInput: JSON.stringify(payload) });
@@ -1374,6 +1429,7 @@ await test('a spoofed text tag confers no ownership', () => {
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1419,6 +1475,7 @@ await test('repair closes a bracket this plugin opened even if the summary never
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1441,6 +1498,7 @@ await test('a bracket opened by another writer is never closed by repair', () =>
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1512,6 +1570,7 @@ await test('repair closes an owned bracket even when its checkpoint never landed
   mod.apply({
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    inject: INJECT,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: () => undefined,
   });
@@ -1632,6 +1691,7 @@ if (REAL_LOG) {
     mod.apply({
       commands: { register: (def) => { handler = def.handler; return () => {}; } },
       sessions: { get: () => session },
+      inject: INJECT,
       effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     });
     const run = (payload) => handler({ agent: { id: 'real' }, rawInput: JSON.stringify(payload) });
@@ -1658,8 +1718,162 @@ if (REAL_LOG) {
   });
 }
 
-/* ---------------------------------------------------------------- summary */
+/* ------------------------------------------------------- model-facing tool */
 
+const callTool = (bench, args) => bench.tool.def.execute(args, { agent: { session: bench.session } });
+
+await test('the model tool is registered but hidden until the switch is on', () => {
+  const b = bench();
+  assert.ok(b.tool, 'apply must register the tool through ctx.inject');
+  assert.equal(b.tool.def.name, 'trim_context');
+  // Registry-ready shape: raw JSON Schema at the root, not the defineTool DSL.
+  assert.equal(b.tool.def.parameters.type, 'object');
+  assert.deepEqual(b.tool.def.parameters.required, ['action']);
+  assert.deepEqual(b.tool.def.parameters.properties.action.enum, ['list', 'trim']);
+  const when = () => b.tool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
+
+  assert.equal(when(), false, 'a session starts with the tool OFF');
+  b.command({ action: 'set_tool', enabled: true });
+  assert.equal(when(), true);
+  b.command({ action: 'set_tool', enabled: false });
+  assert.equal(when(), false, 'the LAST set_tool wins');
+});
+
+await test('the panel switch reads the same answer the tool follows', () => {
+  const b = bench();
+  const off = JSON.parse(b.run({ action: 'list_json' }).text);
+  assert.deepEqual(off.tool, { name: 'trim_context', enabled: false });
+  const res = b.command({ action: 'set_tool', enabled: true });
+  assert.equal(res.kind, 'success', res.text);
+  const on = JSON.parse(b.run({ action: 'list_json' }).text);
+  assert.deepEqual(on.tool, { name: 'trim_context', enabled: true });
+});
+
+await test('a fork does not inherit the switch from the session it copied', () => {
+  // The switch lives in the session's OWN log. A fork copies the parent prefix,
+  // so reading `snapshotEvents` would carry "the model may rewrite my context"
+  // into a conversation whose user never granted it.
+  const parentEvents = buildConversation();
+  const flipped = parentEvents.concat([{
+    type: 'command/run',
+    time: Date.now(),
+    data: {
+      commandId: 'cmd-parent',
+      name: 'trim_context',
+      args: JSON.stringify({ action: 'set_tool', enabled: true }),
+      source: { kind: 'user' },
+    },
+  }]);
+  const parent = new FakeSession(flipped);
+  const forked = new FakeSession(
+    flipped.concat([{ type: 'session/end-seed', seq: flipped.length, data: { inherited: true } }]),
+    flipped.length + 1,
+  );
+
+  const cases = [parent, forked];
+  const values = cases.map((session) => {
+    let tool = null;
+    mod.apply({
+      commands: { register: () => () => {} },
+      sessions: { get: () => session },
+      inject: (deps, cb) => {
+        if (!deps.includes('tools')) return;
+        cb({ tools: { register: (def, options) => { tool = { def, options }; return () => {}; } }, effect: (fn) => fn() });
+      },
+      effect: () => () => {},
+    });
+    return tool.options.when({ agent: { session } });
+  });
+  assert.deepEqual(values, [true, false]);
+});
+
+await test('the tool refuses to run once the switch is off', () => {
+  const b = bench();
+  assert.throws(() => callTool(b, { action: 'list' }), /已关闭/);
+  b.command({ action: 'set_tool', enabled: true });
+  assert.doesNotThrow(() => callTool(b, { action: 'list' }));
+});
+
+await test('the tool lists only the turns it can trim, without conversation text', () => {
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  const out = callTool(b, { action: 'list' });
+  const parsed = JSON.parse(out.text);
+  assert.equal(typeof parsed.turns, 'number', 'a count, not a full catalog');
+  assert.ok(Array.isArray(parsed.trimmable));
+  assert.ok(parsed.trimmable.length > 0);
+  for (const turn of parsed.trimmable) {
+    assert.deepEqual(Object.keys(turn).sort(), ['toolCalls', 'turn', 'userSeq']);
+    assert.equal(turn.user, undefined, 'the tool result must not carry question text');
+    assert.equal(turn.assistant, undefined, 'the tool result must not carry answer text');
+  }
+
+  // Every listed row really is trimmable, and trimming works by the number given.
+  const first = parsed.trimmable[0];
+  const res = callTool(b, { action: 'trim', turn: first.turn });
+  assert.match(res.text, new RegExp(`已修剪第 ${first.turn} 轮`));
+  const after = JSON.parse(callTool(b, { action: 'list' }).text);
+  assert.equal(after.trimmable.some((t) => t.turn === first.turn), false, 'a trimmed row leaves the list');
+});
+
+await test('a model trim is written, and attributed to the model', () => {
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  const out = callTool(b, { action: 'trim', turn: 1 });
+  assert.match(out.text, /已修剪第 1 轮/);
+
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.match(summary.data.summary[0].text, /模型/);
+  assert.doesNotMatch(summary.data.summary[0].text, /用户手动/);
+
+  const checkpoint = b.session.log.find(
+    (e) => e.type === 'user/message' && (e.data.source || {}).kind === 'compact-checkpoint',
+  );
+  assert.match(checkpoint.data.content[0].text, /模型/);
+  assert.doesNotMatch(checkpoint.data.content[0].text, /用户/);
+
+  const row = b.row(1);
+  assert.equal(row.trimmed, true);
+  assert.equal(row.toolCalls, 0);
+});
+
+await test('a user trim keeps saying the user did it', () => {
+  const b = bench();
+  b.act('trim_tools', 1);
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'user');
+  assert.match(summary.data.summary[0].text, /用户手动/);
+});
+
+await test('the tool refuses the turn it is running inside', () => {
+  const b = bench({ leaveLastTurnOpen: true });
+  b.command({ action: 'set_tool', enabled: true });
+  const running = b.dump().find((t) => t.running);
+  assert.ok(running, 'the fixture must leave one turn open');
+  assert.throws(() => callTool(b, { action: 'trim', turn: running.label }), /进行中/);
+});
+
+await test('the tool can list and trim, but never delete or strip', () => {
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  for (const action of ['delete_turn', 'strip_injected', 'repair']) {
+    assert.throws(() => callTool(b, { action, turn: 1 }), /未知 action/, `${action} must stay UI-only`);
+  }
+  const before = b.session.surface.nodes.slice();
+  assert.throws(() => callTool(b, { action: 'delete_turn', turn: 1 }), /未知 action/);
+  assert.deepEqual(b.session.surface.nodes, before, 'a refused action must not touch the surface');
+});
+
+await test('a model trim leaves a session the restore path would accept', () => {
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  callTool(b, { action: 'trim', turn: 2 });
+  assertRestorable(b.session.log);
+  assert.equal(b.session.compaction, null);
+});
+
+/* ---------------------------------------------------------------- summary */
 const failed = results.filter((ok) => !ok).length;
 process.stdout.write(`\n${results.length - failed}/${results.length} passed\n`);
 if (failed > 0) process.exit(1);

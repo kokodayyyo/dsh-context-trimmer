@@ -53,6 +53,11 @@ const format = await import(pathToFileURL(found.format).href);
 const { Session } = dsh;
 const { releasedV4SessionFormatCodec, restoreReleasedV4Artifact } = format;
 
+// The real registry validates what a definition declares. Imported directly by
+// path because a profile bundle cannot resolve `@deepseek-ai/dsh-tools`.
+const toolsPath = path.join(found.root, '@deepseek-ai', 'dsh-tools', 'lib', 'index.js');
+const tools = fs.existsSync(toolsPath) ? await import(pathToFileURL(toolsPath).href) : null;
+
 const pluginMod = await import(pathToFileURL(path.join(HERE, 'index.js')).href);
 
 const HEADER = {
@@ -120,11 +125,24 @@ function buildSession() {
 
 function harness(session) {
   let handler = null;
+  const registered = [];
   const ctx = {
     get: () => undefined,
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     sessions: { get: () => session },
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
+    inject: (deps, cb) => {
+      if (!Array.isArray(deps) || !deps.includes('tools')) return;
+      cb({
+        tools: {
+          register: (def, options) => {
+            registered.push({ def, options });
+            return () => {};
+          },
+        },
+        effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+      });
+    },
   };
   pluginMod.apply(ctx);
   assert.ok(handler, 'the plugin must register a command handler');
@@ -135,7 +153,18 @@ function harness(session) {
     attachments: [],
     signal: new AbortController().signal,
   });
-  return { invoke };
+  // The real command service appends `command/run` (with `args`) BEFORE the
+  // handler; the switch is derived from exactly that row.
+  const command = (payload) => {
+    session.append('command/run', {
+      commandId: `cmd-${session.seq}`,
+      name: 'trim_context',
+      args: JSON.stringify(payload),
+      source: { kind: 'user' },
+    });
+    return invoke(payload);
+  };
+  return { invoke, command, tool: registered[0] };
 }
 
 const results = [];
@@ -292,6 +321,87 @@ test('a nested bracket is accepted live but refused at restore (documents the re
   assert.equal(liveError, null, 'live append does not police brackets in 0.2.x');
   const err = restoreError([...session.snapshotEvents()]);
   assert.match(String(err), /overlaps an open compaction/);
+});
+
+test('a model trim written inside an open step still restores', () => {
+  // The one thing a UI-only trim never had to prove: the checkpoint is appended
+  // BETWEEN a tool/call and its tool/result, while a step is open. The bracket
+  // owner is that open turn.
+  const session = buildSession();
+  const { command, tool } = harness(session);
+  assert.ok(tool, 'the plugin must register the model-facing tool');
+
+  session.append('turn/start', { turn: 3 });
+  session.append('step/start', { turn: 3, step: 1 });
+  session.append('assistant/message', {
+    turn: 3, step: 1, stream: [],
+    message: {
+      id: asstId(), role: 'assistant',
+      content: [{ type: 'tool-call', id: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('tool/call', { turn: 3, step: 1, callId: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' });
+
+  assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), false,
+    'the tool starts hidden');
+  command({ action: 'set_tool', enabled: true });
+  assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), true);
+
+  const before = [...session.surface.nodes];
+  const result = tool.def.execute({ action: 'trim', turn: 1 }, { agent: { session } });
+  assert.match(result.text, /已修剪第 1 轮/);
+  assert.equal([...session.surface.nodes].length < before.length, true, 'the tool span left the surface');
+
+  // The call this trim interrupted still settles, and the turn closes normally.
+  session.append('tool/result', {
+    turn: 3, step: 1,
+    message: {
+      id: 'r-trim', role: 'tool', toolCallId: 'c-trim',
+      content: [{ type: 'text', text: result.text }], source: { kind: 'tool', callId: 'c-trim' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 3, step: 1, stream: [],
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn: 3, step: 1 });
+  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+
+  const summary = [...session.snapshotEvents()].find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.equal(summary.data.trimmer.label, 1);
+  assert.equal(summary.data.compactionId !== undefined, true);
+  // The bracket owner is the turn that was open when the tool ran, not the one trimmed.
+  const start = [...session.snapshotEvents()].find((e) => e.type === 'compaction/start');
+  assert.equal(start.data.turn, 3);
+});
+
+test('the model tool definition is registry-ready for the real tool service', () => {
+  // `ToolsService.register` validates only `output`; `parameters` goes straight
+  // to the wire. A definition shaped like the `defineTool` DSL (per-property
+  // entries with `required: true`) would therefore be accepted and then sent as
+  // a malformed schema — the model would see garbage. Check the real projectors.
+  const session = buildSession();
+  const { tool } = harness(session);
+  assert.ok(tool, 'the plugin must register the model-facing tool');
+  assert.equal(tool.def.parameters.type, 'object');
+  assert.deepEqual(tool.def.parameters.required, ['action']);
+  assert.deepEqual(tool.def.parameters.properties.action.enum, ['list', 'trim']);
+
+  if (tools === null) {
+    console.log('     (dsh-tools not found: skipped the registry projection check)');
+    return;
+  }
+  tools.assertSupportedJsonSchema(tool.def.parameters);
+  tools.assertSupportedJsonSchema(tool.def.output.schema);
+  const projected = tools.projectToolSchema(tool.def, true);
+  assert.deepEqual(projected.parameters, tool.def.parameters, 'parameters must survive schema projection');
+  assert.equal(typeof tool.def.output.render, 'function');
+  assert.equal(tool.def.name, 'trim_context');
 });
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);

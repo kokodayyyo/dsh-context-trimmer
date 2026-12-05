@@ -6,8 +6,9 @@
 - 每次修剪写成一个 **DSH 原生 compaction 事务**（`compaction/start → summary → compact-checkpoint → end`），不是自定义标记。
 - 面板的每个按钮都由 **Host 亲自预判**；不可能点的按钮会禁用并在 tooltip 里说明原因。
 - 支持 fork / 子会话，也支持「刚被自动压缩过」的会话。
+- 2.3 起可以选择让**模型自己**做「只留问答」（面板开关，默认关、按会话、fork 不继承）。
 
-当前版本 `2.2.0`，Host 构建号 `b18-atomic-batch`。
+当前版本 `2.3.0`，Host 构建号 `b24-model-tool`。
 
 ---
 
@@ -23,6 +24,8 @@
 
 要求 **DSH ≥ 0.2.2**：本插件依赖 `session.append(events[])` 的原子批写，以及 `compaction/start|summary|end` + `compact-checkpoint` 这套契约。更早的 0.1.x 没有数组批写，写入会直接失败（不会写坏日志）。
 
+实测版本：**0.2.2-rc.5**（`dsh` / `dsh-tools` / `dsh-session` / `dsh-session-format-v3-to-v4` 均为该版本；两套测试与 C1 探针都跑在这份安装上）。换版本后请重跑 `test-real.mjs`——它校验的是「本机这一份」而不是某个通用契约。
+
 | 文件 | 作用 |
 | --- | --- |
 | `index.js` | Host 半部分：注册 `/trim_context`，写 surface 压缩事务 |
@@ -34,8 +37,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b18-atomic-batch`
-2. 面板头部徽章 → `全量 · b18-atomic-batch`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b24-model-tool`
+2. 面板头部徽章 → `全量 · b24-model-tool`
 
 ---
 
@@ -71,6 +74,23 @@
 
 > 注：修剪**不保留** `reasoning` 块，且预览与折叠都只取 `text` 块——reasoning 既不该进 user 消息，也不该出现在「回复」预览里。
 
+### 让模型自己修剪（2.3 起）
+
+面板头部「刷新」左边多了一个开关：**模型可修剪 · 开 / 关**。
+
+| | 行为 |
+| --- | --- |
+| 默认 | **关**。关闭时工具从模型的 schema 里消失——不花 token，也根本调不到 |
+| 粒度 | **按会话**。A 会话打开不影响 B 会话；**fork 从关开始**（不继承父会话的授权） |
+| 生效时机 | 打开后**下一次模型请求**起可见；关闭后已发出的调用会被 `execute` 拒绝 |
+| 持久化 | 状态来自本会话自己的 `command/run` 记录，重启、重新打开会话都还在 |
+| 模型能做什么 | `list`（列出轮次）+ `trim`（只留问答）。**不能**删除整轮、不能清注入、不能修剪正在生成的这一轮 |
+| 归属 | 模型触发的修剪在 `summary.trimmer.by = "model"`，检查点文案写「已由模型折叠」，不会被记成用户操作 |
+
+为什么这样切：开关本身是一条**命令**，模型无法调用命令，所以它不能给自己授权；`delete_turn` / `strip_injected` 留给人，因为一个删掉整轮、一个可能永久移除持久注入，都需要面板那句确认对话框。
+
+模型侧看到的工具描述只有一句「折叠某一轮的工具调用与结果，只保留提问与最终回答」，参数是 `action` / `turn` / `userSeq`。`list` **只返回当前可修剪的轮次**（最多 40 条），不带对话正文——把整份轮次目录塞进工具结果，在长会话里就是一次几十 KB 的上下文炸弹。
+
 ### 命令行等价形式
 
 ```
@@ -80,6 +100,7 @@
 /trim_context {"action":"delete_turn","turn":2}
 /trim_context {"action":"strip_injected","turn":2}                      ← 只清瞬时注入
 /trim_context {"action":"strip_injected","turn":2,"includeDurable":true} ← 清持久注入
+/trim_context {"action":"set_tool","enabled":true}                      ← 打开「模型可修剪」（面板开关）
 /trim_context {"action":"repair"}                                       ← 闭合本插件遗留的未闭合事务
 /trim_context {"action":"build"}
 ```
@@ -95,7 +116,7 @@ compaction/start    { compactionId, sourceCommandId, turn: null | N }
 compaction/summary  { compactionId, summary: [{type:'text', text:'…'}],
                       shadowedRange: {start, end}, shadowedSeqs: [...],
                       shadowedTokenCount, provider, model,
-                      trimmer: { mode, label, userSeq } }
+                      trimmer: { mode, label, userSeq, by: 'user' | 'model' } }
 user/message        source: { kind: 'compact-checkpoint', compactionId }
                     surfaceOp: { op:'replace', startSeq, endSeq }
                     sourceEventSeqs: [startSeq, summarySeq, ...被折叠的表面节点]
@@ -160,12 +181,14 @@ compaction/end      { compactionId, turn }
 
 | 现象 | 处理 |
 | --- | --- |
-| 头部显示 `本地` / `窗口内` 而不是 `全量 · b18-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
+| 头部显示 `本地` / `窗口内` 而不是 `全量 · b24-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
 | 警告「命令已发送，但…上下文表面没有变化」 | 看它下面有没有「Host 拒绝了本次操作：…」，那才是真实原因 |
 | 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b18-atomic-batch` | 对应的半部分还是旧代码：重装并重启 |
+| 头部的 build 号不是 `b24-model-tool` | 对应的半部分还是旧代码：重装并重启 |
+| 开关一直显示「关」 | 开关状态读的是 Host 的 `list_json`；先确认头部是 `全量 · b24-…`，再点「刷新」 |
+| 模型说没有 `trim_context` 工具 | 开关没开，或这是另一个会话（开关按会话隔离），或 fork（fork 从关开始） |
 | 「右上角的占用圈」没变 | 上下文占用在**下次发送消息后**才重算 |
 
 ---
@@ -190,11 +213,17 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 两套测试各有分工，不要用一个代替另一个：
 
-- **`test-synthetic.mjs`（39 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
+- **`test-synthetic.mjs`（50 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
   **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
-- **`test-real.mjs`（7 例）**直接 import 真实的 `@deepseek-ai/dsh-session` 与 `dsh-session-format-v3-to-v4`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
+- **`test-real.mjs`（9 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中两例专属于「模型自己修剪」：**在模型的一步中间写检查点**（`tool/call` 与 `tool/result` 之间），以及**工具定义能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
 
-首选的 `DSH_MODULES` 来源：把安装目录里的 `node_modules`（`D:\DSH\resources\app.asar` 解包后那一份）指过来即可。
+首选的 `DSH_MODULES` 来源就是**安装目录里的那一份**——Desktop 的包在 `app.asar` 内，普通 `node` 读不了，用运行时的 Electron 跑：
+
+```powershell
+$env:ELECTRON_RUN_AS_NODE = '1'
+$env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
+& "D:\DSH\DeepSeek Harness.exe" .\test-real.mjs
+```
 
 覆盖重点：
 
@@ -211,7 +240,7 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 | 半部分 | 依赖 | 注册 |
 | --- | --- | --- |
-| Host | `commands`、`sessions`（`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}` |
+| Host | `commands`、`sessions`（`tools` 可选：不在时只注册命令；`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}`；`ctx.inject(['tools'], …)` 里 `tools.register(tool, { when })` |
 | Web | `slots`、`remote` | `sidebar.right.pane.tab` / `.title`、`conversation.input.right`、`conversation.composer.dock`、`conversation.chat.commandview`，以及 `ctx.inject(['sidebarRight','sidebarRightTabs'])` |
 
 改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是四条事件的一次批写**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。
@@ -226,5 +255,7 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 - 折叠后不会立刻重算上下文占用，需等下一次发送。
 - **面板数据通道**：每次刷新仍会通过 `command/done` 的文本携带一次结构化行数据（不含对话正文；1000 轮约 200KB），因而会写进会话日志。彻底的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
 - 面板里的问答预览来自**已加载的窗口**；窗口之外的轮次只显示结构性信息（轮次号、工具调用数、注入条数）。这是为了避免把对话正文复制进命令日志。
-- 文件体量：`index.js` ~1500 行、`client.js` ~1790 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
+- **模型可修剪**打开后，每次请求多约 200 token 的工具 schema；关掉即消失。
+- 模型只能修剪**已结束**的轮次；它看不见当前的轮次号之外的信息，必须先 `list`。它也不能看到你尚未加载到窗口里的问答正文（工具结果同样不含正文）。
+- 文件体量：`index.js` ~1640 行、`client.js` ~1830 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。

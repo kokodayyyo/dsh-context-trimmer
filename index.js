@@ -43,6 +43,15 @@
  *   trim_tools      — collapse a turn's assistant/tool span into one answer.
  *   delete_turn     — replace a whole turn with a removal checkpoint.
  *   strip_injected  — drop a turn's injected context, keeping the question.
+ *   set_tool        — allow or forbid the model's own `trim_context` tool for
+ *                     THIS session (the panel's switch).
+ *
+ * The model may call `trim_context` itself, but only `list` and `trim`, and only
+ * where `set_tool` turned it on. `delete_turn` and `strip_injected` stay
+ * UI-only: they are destructive, irreversible for durable carriers, and the
+ * panel gates them behind a confirmation the model cannot give. The switch is a
+ * command, so the model cannot grant itself the capability — command
+ * invocations are not model-reachable.
  */
 
 export const name = 'dsh-context-trimmer-host';
@@ -53,7 +62,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b18-atomic-batch';
+const HOST_BUILD = 'b24-model-tool';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -75,7 +84,23 @@ const LEGACY_INJECT_KIND = 'context-trimmer-stripped';
 const TRIM_PLACEHOLDER = '（该轮的工具调用过程已由用户手动修剪，内容已从上下文中移除）';
 /** Text that replaces the tool chatter when the real final answer is kept. */
 const TRIM_NOTE = '（本轮的工具调用过程已由用户手动修剪，原始回答保留在下一则消息中）';
-/** Prefix of the identity tag carried in `compaction/summary.summary`. */
+
+/**
+ * The same two notes for a trim the MODEL performed.
+ *
+ * The checkpoint is durable and the panel renders it as a tombstone, so the
+ * actor has to be spelled out: attributing a model-initiated edit to the user
+ * would put a false statement in the session log.
+ */
+const TRIM_PLACEHOLDER_BY_MODEL = '（该轮的工具调用过程已由模型折叠，内容已从上下文中移除）';
+const TRIM_NOTE_BY_MODEL = '（本轮的工具调用过程已由模型折叠，原始回答保留在下一则消息中）';
+
+/** Who asked for a transaction: the user through the panel, or the model. */
+const BY_USER = 'user';
+const BY_MODEL = 'model';
+
+/** The model-facing tool this plugin registers. */
+const MODEL_TOOL = 'trim_context';
 
 /**
  * Injected `user/message` kinds this plugin may clear.
@@ -955,6 +980,9 @@ function writeCheckpoint(ctx, session, opts) {
       mode: opts.mode,
       label: opts.label,
       userSeq: opts.userSeq === undefined ? null : opts.userSeq,
+      // Who asked for it. `repair` only proves THIS plugin wrote the bracket;
+      // this field is the audit trail the panel and the log agree on.
+      by: opts.by === BY_MODEL ? BY_MODEL : BY_USER,
     },
   };
 
@@ -1015,7 +1043,7 @@ function foreignCheckpointInside(session, index, span, trims) {
 // the Host cannot keep.
 
 /** Plan `trim_tools` for one row: the closed span and the checkpoint content. */
-function planTrim(session, plan, group, trims) {
+function planTrim(session, plan, group, trims, by = BY_USER) {
   if (group.running) return { error: refuseRunningText(group, '修剪') };
 
   const raw = toolSpanOf(group);
@@ -1072,7 +1100,7 @@ function planTrim(session, plan, group, trims) {
     && answerBlocks(lastContent).length > 0
   ) {
     end -= 1;
-    content = [{ type: 'text', text: TRIM_NOTE }];
+    content = [{ type: 'text', text: by === BY_MODEL ? TRIM_NOTE_BY_MODEL : TRIM_NOTE }];
   }
 
   const shadowed = plan.index.nodes.slice(span.start, end + 1);
@@ -1091,7 +1119,7 @@ function planTrim(session, plan, group, trims) {
     }
     if (!sourceMessage) return { error: '没有找到该轮最终的助手消息，无法安全替换。' };
     const kept = answerBlocks(sourceMessage.content);
-    content = kept.length > 0 ? kept : [{ type: 'text', text: TRIM_PLACEHOLDER }];
+    content = kept.length > 0 ? kept : [{ type: 'text', text: by === BY_MODEL ? TRIM_PLACEHOLDER_BY_MODEL : TRIM_PLACEHOLDER }];
   }
 
   return { span: { start: span.start, end }, shadowed, content };
@@ -1187,12 +1215,13 @@ function trimTools(session, payload, env) {
   const trims = trimmerIndex(log);
   const plan = surfacePlan(session);
   const group = findTurn(session, plan.index.nodes, payload, log, trims);
-  if (!group) return fail('没有找到要修剪的轮次（请点「刷新」后重试）。');
+  if (!group) return fail('没有找到这一轮（可能已被移除或修剪过）：先用 list 确认轮次号。');
 
   const blocked = transactionBlocker(log);
   if (blocked) return fail(blocked);
 
-  const planned = planTrim(session, plan, group, trims);
+  const by = env.by === BY_MODEL ? BY_MODEL : BY_USER;
+  const planned = planTrim(session, plan, group, trims, by);
   if (planned.error) return fail(planned.error);
 
   writeCheckpoint(env.ctx, session, {
@@ -1203,10 +1232,12 @@ function trimTools(session, payload, env) {
     endSeq: plan.index.nodes[planned.span.end],
     shadowed: planned.shadowed,
     content: planned.content,
-    summary: `用户手动修剪第 ${group.label} 轮的工具调用（折叠 ${planned.shadowed.length} 个表面节点）`,
+    summary: (by === BY_MODEL ? '模型按用户开启的能力修剪' : '用户手动修剪') +
+      `第 ${group.label} 轮的工具调用（折叠 ${planned.shadowed.length} 个表面节点）`,
     mode: TRIM_MODE,
     label: group.label,
     userSeq: group.userSeq,
+    by,
   });
 
   return ok(
@@ -1370,16 +1401,9 @@ function rowLines(rows, nodes) {
 }
 
 function listTurns(session) {
-  const nodes = surfaceNodes(session);
-  const log = logEvents(session);
-  const trims = trimmerIndex(log);
-  const plan = surfacePlan(session);
-  const blocked = transactionBlocker(log);
-  const ranges = buildUserRanges(log);
-  const rows = groupTurns(session, nodes, log, trims)
-    .map((g) => describeTurn(g, session, log, trims, plan, blocked, ranges));
-  if (rows.length === 0) return ok('当前会话还没有真实提问。');
-  return ok(rowLines(rows, nodes));
+  const { nodes, turns } = describeTurns(session);
+  if (turns.length === 0) return ok('当前会话还没有真实提问。');
+  return ok(rowLines(turns, nodes));
 }
 
 /**
@@ -1393,6 +1417,23 @@ function listTurns(session) {
  * report that carries the text.
  */
 function listTurnsJson(session) {
+  const { turns, blocked } = describeTurns(session);
+  return ok(JSON.stringify({
+    build: HOST_BUILD,
+    turns: turns.map(({ user, assistant, ...rest }) => rest),
+    blocked,
+    tool: toolInfo(session),
+  }));
+}
+
+/**
+ * One fold of the surface into rows, shared by every reader.
+ *
+ * The panel dump, the human `list` report and the model's `list` answer are
+ * three renderings of the SAME rows; computing them separately is how a button
+ * ends up promising something the Host refuses.
+ */
+function describeTurns(session) {
   const nodes = surfaceNodes(session);
   const log = logEvents(session);
   const trims = trimmerIndex(log);
@@ -1400,9 +1441,92 @@ function listTurnsJson(session) {
   const blocked = transactionBlocker(log);
   const ranges = buildUserRanges(log);
   const turns = groupTurns(session, nodes, log, trims)
-    .map((g) => describeTurn(g, session, log, trims, plan, blocked, ranges))
-    .map(({ user, assistant, ...rest }) => rest);
-  return ok(JSON.stringify({ build: HOST_BUILD, turns, blocked }));
+    .map((g) => describeTurn(g, session, log, trims, plan, blocked, ranges));
+  return { nodes, turns, blocked };
+}
+
+/**
+ * The tool's `list` answer: only the rows the model can actually act on.
+ *
+ * Deliberately NOT the panel's dump. Handing a 1000-turn session's catalog to
+ * the model as a tool result would be a 200 KB context bomb for no benefit — it
+ * can only trim what `canTrim` admits, so that is all it gets, capped.
+ */
+function modelTurnList(session) {
+  const { turns } = describeTurns(session);
+  const trimmable = [];
+  for (const turn of turns) {
+    if (!turn.canTrim) continue;
+    trimmable.push({ turn: turn.turn, userSeq: turn.userSeq, toolCalls: turn.toolCalls });
+  }
+  const LIMIT = 40;
+  return JSON.stringify({
+    turns: turns.length,
+    trimmable: trimmable.slice(0, LIMIT),
+    ...(trimmable.length > LIMIT ? { omitted: trimmable.length - LIMIT } : {}),
+    note: '只有 trimmable 里的轮次可以修剪；trim 时用 turn（或 userSeq）。',
+  });
+}
+
+/** What the panel's switch renders, and what the tool's availability follows. */
+function toolInfo(session) {
+  return { name: MODEL_TOOL, enabled: toolEnabled(session) };
+}
+
+/**
+ * Cached "may the model trim this session?" answer.
+ *
+ * Keyed by `session.id` and validated against `session.seq`: any new event
+ * (including the `command/run` that flips the switch) invalidates the entry, so
+ * the read is O(log) only when the log actually moved.
+ */
+const TOOL_FLAG = new Map();
+
+/**
+ * Whether the model may call `MODEL_TOOL` in this session.
+ *
+ * The switch is the LAST `set_tool` command recorded in the session's OWN log.
+ * `ownEvents()` deliberately drops a fork's copied prefix: a fork is a new
+ * conversation, and inheriting "the model may rewrite my context" from the
+ * parent would be consent the user never gave for it.
+ */
+function toolEnabled(session) {
+  if (!session) return false;
+  const cached = TOOL_FLAG.get(session.id);
+  if (cached && cached.seq === session.seq) return cached.enabled;
+  let enabled = false;
+  const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
+  for (const ev of events) {
+    if (!ev || ev.type !== 'command/run') continue;
+    const data = ev.data || {};
+    if (data.name !== 'trim_context' || typeof data.args !== 'string') continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(data.args);
+    } catch {
+      continue;
+    }
+    if (parsed && parsed.action === 'set_tool') enabled = parsed.enabled === true;
+  }
+  TOOL_FLAG.set(session.id, { seq: session.seq, enabled });
+  if (TOOL_FLAG.size > 64) TOOL_FLAG.delete(TOOL_FLAG.keys().next().value);
+  return enabled;
+}
+
+/**
+ * Flip the switch for one session.
+ *
+ * This handler records nothing: the command service has already appended
+ * `command/run` with the raw JSON as `args`, and `toolEnabled` reads exactly
+ * that. So the switch survives a restart and a re-opened session without a new
+ * event type, a settings write, or a second source of truth.
+ */
+function setTool(session, payload) {
+  const enabled = payload && payload.enabled === true;
+  TOOL_FLAG.delete(session.id);
+  return ok(enabled
+    ? `已允许模型在本会话调用 ${MODEL_TOOL}（下一次模型请求生效）。`
+    : `已禁止模型调用 ${MODEL_TOOL}。`);
 }
 
 /**
@@ -1475,12 +1599,18 @@ export function apply(ctx) {
         if (action === 'list') return listTurns(session);
         if (action === 'list_json') return listTurnsJson(session);
         if (action === 'build') return ok(`Host 构建版本：${HOST_BUILD}`);
+        // The switch. It records nothing itself: the command service already
+        // appends `command/run` with this raw JSON as `args`, and `toolEnabled`
+        // reads the LAST such record. That makes the switch durable and
+        // per-session without a new event type or a settings write.
+        if (action === 'set_tool') return setTool(session, payload);
 
         const log = logEvents(session);
         const env = {
           ctx,
           commandId: invocation && typeof invocation.commandId === 'string' ? invocation.commandId : undefined,
           turn: openTurnNumber(log),
+          by: BY_USER,
         };
         if (action === 'trim_tools') return trimTools(session, payload, env);
         if (action === 'delete_turn') return deleteTurn(session, payload, env);
@@ -1501,4 +1631,88 @@ export function apply(ctx) {
       /* ignore */
     }
   });
+
+  // Optional child: a composition without the tool registry keeps the command
+  // half. `when` is what makes the switch real — a disabled tool is absent from
+  // the step's schema, so it costs no tokens and cannot be called at all.
+  ctx.inject(['tools'], (child) => {
+    child.effect(() => {
+      try {
+        return child.tools.register(modelTool(ctx), {
+          when: ({ agent }) => toolEnabled(agent && agent.session),
+        });
+      } catch (err) {
+        // A name collision with a future harness tool must not take the command
+        // half down with it: the panel is still the primary interface.
+        if (typeof console !== 'undefined') console.error('[context-trimmer] tool registration failed:', err);
+        return () => {};
+      }
+    });
+  });
+}
+
+/**
+ * The model-facing half of「只留问答」.
+ *
+ * Only `list` and `trim` are reachable here. `delete_turn` and `strip_injected`
+ * stay UI-only: deleting a turn erases evidence irreversibly, and clearing a
+ * durable carrier removes guidance for the rest of the session — both need the
+ * confirmation dialog the panel shows and a tool cannot.
+ */
+function modelTool(ctx) {
+  return {
+    name: MODEL_TOOL,
+    description:
+      '查看本会话的问答轮次，并把某一轮中间的 tool 调用与结果从模型上下文中折叠掉，' +
+      '只保留提问与最终回答。只能作用于已经结束的轮次；折叠后这些内容不再出现在后续请求里。' +
+      '先用 action=list 取得轮次号。',
+    // A registry-ready definition carries RAW JSON Schema here, not the
+    // per-property DSL: `defineTool` is what compiles that DSL, and a bundle
+    // cannot import it (the profile resolves no `@deepseek-ai/dsh-tools`).
+    // `ToolsService.register` projects `parameters` straight onto the wire.
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'trim'],
+          description: 'list：列出当前可修剪的轮次；trim：折叠其中一轮。',
+        },
+        turn: { type: 'integer', description: 'trim 时的轮次号，取自 list 返回的 turn。' },
+        userSeq: { type: 'integer', description: 'turn 不唯一时用它精确定位同一轮。' },
+      },
+      required: ['action'],
+    },
+    output: {
+      // Raw JSON Schema too — `required` belongs to the OBJECT, not to the
+      // property (`defineTool` compiles the DSL form into exactly this).
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    execute(args, exec) {
+      const session = exec && exec.agent && exec.agent.session;
+      if (!session) throw new Error(`${MODEL_TOOL} 需要一个会话`);
+      // `when` gates admission per step; this re-check covers the batch that was
+      // already admitted when the switch went off.
+      if (!toolEnabled(session)) {
+        throw new Error('模型自主修剪已关闭：请在「上下文修剪器」面板顶部打开开关');
+      }
+      if (args.action === 'list') return { text: modelTurnList(session) };
+      if (args.action !== 'trim') throw new Error(`未知 action：${String(args.action)}（可用 list / trim）`);
+      const log = logEvents(session);
+      const result = trimTools(session, { turn: args.turn, userSeq: args.userSeq }, {
+        ctx,
+        commandId: undefined,
+        turn: openTurnNumber(log),
+        by: BY_MODEL,
+      });
+      if (result.kind === 'error') throw new Error(result.text);
+      return { text: result.text };
+    },
+  };
 }

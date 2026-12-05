@@ -886,7 +886,7 @@ window.__ModuleLoader__.load({
 
     function useHostTurns(params) {
       const { sessionId, enabled, refreshKey, getWindow, run } = params;
-      const [state, setState] = React.useState({ status: 'idle', turns: null, build: null, error: '' });
+      const [state, setState] = React.useState({ status: 'idle', turns: null, build: null, tool: null, error: '' });
       const busy = React.useRef(false);
       /** Whether a forced refresh arrived while a load was in flight. */
       const queued = React.useRef(false);
@@ -913,7 +913,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         // A different session invalidates whatever the previous fetch returns.
         generation.current += 1;
-        setState({ status: 'idle', turns: null, build: null, error: '' });
+        setState({ status: 'idle', turns: null, build: null, tool: null, error: '' });
       }, [sessionId]);
 
       const load = React.useCallback(async (force) => {
@@ -935,7 +935,7 @@ window.__ModuleLoader__.load({
           const cached = sessionKey && !force ? hostTurnCache.get(sessionKey) : undefined;
           if (cached && beforeTail !== null && cached.head === beforeTail) {
             if (live()) {
-              setState({ status: 'ready', turns: cached.turns, build: cached.build, error: '' });
+              setState({ status: 'ready', turns: cached.turns, build: cached.build, tool: cached.tool ?? null, error: '' });
             }
             return;
           }
@@ -968,14 +968,15 @@ window.__ModuleLoader__.load({
           }
           const dump = found.dump;
           const build = typeof dump.build === 'string' ? dump.build : null;
+          const tool = dump.tool && typeof dump.tool === 'object' ? dump.tool : null;
           if (sessionKey) {
             const head = windowTailSeq(getWindowRef.current ? getWindowRef.current() : null);
-            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build });
+            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool });
             if (hostTurnCache.size > 32) {
               hostTurnCache.delete(hostTurnCache.keys().next().value);
             }
           }
-          setState({ status: 'ready', turns: dump.turns, build, error: '' });
+          setState({ status: 'ready', turns: dump.turns, build, tool, error: '' });
         } catch (err) {
           if (live()) setState((prev) => ({ ...prev, status: 'error', error: errText(err) }));
         } finally {
@@ -1099,6 +1100,28 @@ window.__ModuleLoader__.load({
         background: 'transparent',
         color: '#dc2626',
       },
+      // The model-tool switch: a two-state pill, NOT a toggle that looks like a
+      // button. `role="switch"` + `aria-checked` carry the state for screen
+      // readers; the label spells it out because colour alone must not.
+      switchOff: {
+        padding: '2px 8px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        border: '1px solid var(--dsw-alias-border-subtle, #cbd5e1)',
+        background: 'transparent',
+        color: 'var(--dsw-alias-text-muted, #94a3b8)',
+      },
+      switchOn: {
+        padding: '2px 8px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        border: '1px solid rgba(16,185,129,0.45)',
+        background: 'rgba(16,185,129,0.12)',
+        color: '#047857',
+        fontWeight: 600,
+      },
       note: { fontSize: '11px', color: 'var(--dsw-alias-text-muted, #94a3b8)' },
       err: {
         padding: '6px 8px',
@@ -1173,6 +1196,12 @@ window.__ModuleLoader__.load({
         run,
       });
       const usingHost = Array.isArray(host.state.turns);
+      // The switch reflects the HOST's answer only. A local optimistic value
+      // would be a promise the Host may not keep (a fork starts off, a restart
+      // re-reads the log), so the button renders what the last dump said — and
+      // stays disabled when the dump carries no `tool` at all (an older Host).
+      const toolStatus = usingHost && host.state.tool ? host.state.tool : null;
+      const toolOn = Boolean(toolStatus && toolStatus.enabled);
       // The Host dump carries no conversation text on purpose (it is persisted as
       // `command/done.text` in the session log). Previews come from the loaded
       // window, matched by `userSeq`; a row outside the window simply has none.
@@ -1345,6 +1374,45 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * Flip the model-tool switch for THIS session.
+       *
+       * The command writes nothing itself: the Host derives the state from the
+       * `command/run` record the command service appends. So there is no second
+       * copy to drift, and `setTick` re-reads the Host's answer instead of
+       * trusting the click.
+       */
+      async function toggleTool() {
+        if (busy || !toolStatus) return;
+        const next = !toolOn;
+        setFeedback(null);
+        setManual(null);
+        setBusy(true);
+        setCommandCutoff(Date.now());
+        try {
+          const line = '/trim_context ' + JSON.stringify({ action: 'set_tool', enabled: next });
+          const res = await run(line);
+          if (res && res.matched === false) {
+            setFeedback({
+              kind: 'err',
+              text: 'Host 没有注册 /trim_context 命令（matched: false）。插件是否已加载？',
+            });
+            return;
+          }
+          setFeedback({
+            kind: 'ok',
+            text: next
+              ? '已开启：模型在下一次请求起可以调用 trim_context 修剪本会话。'
+              : '已关闭：模型不再看到 trim_context，已发出的调用会被拒绝。',
+          });
+          setTick((x) => x + 1);
+        } catch (err) {
+          setFeedback({ kind: 'err', text: '切换失败：' + errText(err) });
+        } finally {
+          setBusy(false);
+        }
+      }
+
       function body() {
         if (winState.status === 'error') {
           return h('div', { style: S.err }, winState.reason || '无法读取会话事件');
@@ -1479,7 +1547,20 @@ window.__ModuleLoader__.load({
               : h('span', { style: S.badgeWarn, title: 'Host 轮次尚未返回，先显示本地窗口数据' }, '本地'),
           h('button', {
             type: 'button',
-            style: { ...S.btn, marginLeft: 'auto' },
+            role: 'switch',
+            'aria-checked': toolOn ? 'true' : 'false',
+            style: { ...(toolOn ? S.switchOn : S.switchOff), marginLeft: 'auto' },
+            disabled: busy || !toolStatus,
+            title: !toolStatus
+              ? 'Host 没有返回开关状态（Host 半部分可能是旧版本）：重启 DSH 后再试'
+              : toolOn
+                ? '模型可以在下一步调用 trim_context 折叠本会话的工具过程。点击关闭'
+                : '模型看不到 trim_context。点击允许它在下一步修剪本会话',
+            onClick: toggleTool,
+          }, toolOn ? '模型可修剪 · 开' : '模型可修剪 · 关'),
+          h('button', {
+            type: 'button',
+            style: { ...S.btn, marginLeft: '4px' },
             disabled: busy,
             title: '重新读取会话表面',
             onClick: () => setTick((x) => x + 1),
