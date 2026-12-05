@@ -168,9 +168,9 @@ function harness(session) {
 }
 
 const results = [];
-function test(name, fn) {
+async function test(name, fn) {
   try {
-    fn();
+    await fn();
     results.push(true);
     console.log(`ok   ${name}`);
   } catch (error) {
@@ -179,13 +179,13 @@ function test(name, fn) {
   }
 }
 
-test('the baseline session restores cleanly', () => {
+await test('the baseline session restores cleanly', () => {
   const session = buildSession();
   const err = restoreError([...session.snapshotEvents()]);
   assert.equal(err, null, err);
 });
 
-test('trim writes a transaction the real restore accepts', () => {
+await test('trim writes a transaction the real restore accepts', () => {
   const session = buildSession();
   const { invoke } = harness(session);
   const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
@@ -206,7 +206,7 @@ test('trim writes a transaction the real restore accepts', () => {
   assert.equal(summary.data.model, 'unknown');
 });
 
-test('delete writes a transaction the real restore accepts', () => {
+await test('delete writes a transaction the real restore accepts', () => {
   const session = buildSession();
   const { invoke } = harness(session);
   const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
@@ -216,7 +216,7 @@ test('delete writes a transaction the real restore accepts', () => {
   assert.equal(restoreError([...session.snapshotEvents()]), null);
 });
 
-test('a rejected batch member leaves the plugin usable and the log untouched', () => {
+await test('a rejected batch member leaves the plugin usable and the log untouched', () => {
   const session = buildSession();
   const { invoke } = harness(session);
   const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
@@ -245,7 +245,7 @@ test('a rejected batch member leaves the plugin usable and the log untouched', (
   assert.equal(restoreError([...session.snapshotEvents()]), null);
 });
 
-test('the plugin submits exactly one four-event batch', () => {
+await test('the plugin submits exactly one four-event batch', () => {
   const session = buildSession();
   const { invoke } = harness(session);
   const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
@@ -265,7 +265,7 @@ test('the plugin submits exactly one four-event batch', () => {
   ]], 'one atomic batch, no separate lifecycle appends');
 });
 
-test('a rejected batch member leaves the log and the surface untouched', () => {
+await test('a rejected batch member leaves the log and the surface untouched', () => {
   // The property the plugin depends on: `Session.append([...])` validates the
   // whole batch against an isolated fold before committing anything.
   const session = buildSession();
@@ -305,7 +305,7 @@ test('a rejected batch member leaves the log and the surface untouched', () => {
     'no orphan bracket may be left behind');
 });
 
-test('a nested bracket is accepted live but refused at restore (documents the real gap)', () => {
+await test('a nested bracket is accepted live but refused at restore (documents the real gap)', () => {
   const session = buildSession();
   let liveError = null;
   try {
@@ -323,7 +323,7 @@ test('a nested bracket is accepted live but refused at restore (documents the re
   assert.match(String(err), /overlaps an open compaction/);
 });
 
-test('a model trim written inside an open step still restores', () => {
+await test('a model trim written inside an open step still restores', async () => {
   // The one thing a UI-only trim never had to prove: the checkpoint is appended
   // BETWEEN a tool/call and its tool/result, while a step is open. The bracket
   // owner is that open turn.
@@ -345,11 +345,15 @@ test('a model trim written inside an open step still restores', () => {
 
   assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), false,
     'the tool starts hidden');
-  command({ action: 'set_tool', enabled: true });
+  command({ action: 'set_tool', mode: 'direct' });
   assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), true);
 
   const before = [...session.surface.nodes];
-  const result = tool.def.execute({ action: 'trim', turn: 1 }, { agent: { session } });
+  const result = await tool.def.execute({ action: 'trim', turn: 1 }, {
+    agent: { session },
+    signal: new AbortController().signal,
+    callId: 'c-trim',
+  });
   assert.match(result.text, /已修剪第 1 轮/);
   assert.equal([...session.surface.nodes].length < before.length, true, 'the tool span left the surface');
 
@@ -380,7 +384,7 @@ test('a model trim written inside an open step still restores', () => {
   assert.equal(start.data.turn, 3);
 });
 
-test('the model tool definition is registry-ready for the real tool service', () => {
+await test('the model tool definition is registry-ready for the real tool service', () => {
   // `ToolsService.register` validates only `output`; `parameters` goes straight
   // to the wire. A definition shaped like the `defineTool` DSL (per-property
   // entries with `required: true`) would therefore be accepted and then sent as

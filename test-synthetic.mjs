@@ -302,22 +302,22 @@ function buildConversation(opts = {}) {
     data: { turn, step: 1, stream: [], message: { id: `a${seq}`, role: 'assistant', content: [{ type: 'text', text }], source: { kind: 'model', provider: 'p', model: 'm' } } },
     surfaceOp: 'append',
   });
-  const assistantCall = (text, callId) => push({
+  const assistantCall = (text, callId, tool = { name: 'read', args: '{"path":"x"}' }) => push({
     type: 'assistant/message',
     data: {
       turn, step: 1, stream: [],
       message: {
         id: `a${seq}`,
         role: 'assistant',
-        content: [{ type: 'text', text }, { type: 'tool-call', id: callId, name: 'read', arguments: '{"path":"x"}' }],
+        content: [{ type: 'text', text }, { type: 'tool-call', id: callId, name: tool.name, arguments: tool.args }],
         source: { kind: 'model', provider: 'p', model: 'm' },
       },
     },
     surfaceOp: 'append',
   });
-  const toolCall = (callId) => push({
+  const toolCall = (callId, tool = { name: 'read', args: '{"path":"x"}' }) => push({
     type: 'tool/call',
-    data: { turn, step: 1, callId, name: 'read', arguments: '{"path":"x"}' },
+    data: { turn, step: 1, callId, name: tool.name, arguments: tool.args },
   });
   const toolResult = (callId, text) => push({
     type: 'tool/result',
@@ -334,9 +334,21 @@ function buildConversation(opts = {}) {
 
   turnStart();
   user('Q1 问题一');
-  assistantCall('先看看文件', 'c1');
-  toolCall('c1');
-  toolResult('c1', 'FILE CONTENTS');
+  if (Array.isArray(opts.writes)) {
+    for (let i = 0; i < opts.writes.length; i += 1) {
+      const tool = { name: 'write', args: JSON.stringify({ file_path: opts.writes[i], content: '…' }) };
+      assistantCall(`写文件 ${i}`, `cw${i}`, tool);
+      toolCall(`cw${i}`, tool);
+      toolResult(`cw${i}`, 'ok');
+    }
+  } else {
+    const firstTool = opts.writes === true
+      ? { name: 'write', args: '{"file_path":"src/app.js","content":"…"}' }
+      : undefined;
+    assistantCall('先看看文件', 'c1', firstTool);
+    toolCall('c1', firstTool);
+    toolResult('c1', 'FILE CONTENTS');
+  }
   if (opts.injectedMidTurn) injected('mid-turn snapshot', 'time-context');
   assistantText('A1 回答一');
   turnEnd();
@@ -434,7 +446,11 @@ function bench(opts = {}) {
       });
     },
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
-    get: (name) => (opts.meter && name === 'tokenMeter' ? opts.meter : undefined),
+    get: (name) => {
+      if (name === 'tokenMeter') return opts.meter;
+      if (name === 'userQuestions') return opts.questions;
+      return undefined;
+    },
   };
   mod.apply(ctx);
   const run = (payload, extra) => handler({
@@ -1720,7 +1736,55 @@ if (REAL_LOG) {
 
 /* ------------------------------------------------------- model-facing tool */
 
-const callTool = (bench, args) => bench.tool.def.execute(args, { agent: { session: bench.session } });
+/** Run the tool the way the agent loop does: agent + signal on the exec. */
+const callTool = (bench, args) => bench.tool.def.execute(args, {
+  agent: { session: bench.session },
+  signal: new AbortController().signal,
+  callId: 'call-model-1',
+});
+const failure = async (promise) => {
+  try {
+    await promise;
+    return null;
+  } catch (error) {
+    return error;
+  }
+};
+
+/** A stand-in for `ctx.userQuestions`: records requests, answers on demand. */
+function fakeQuestions(answer) {
+  const calls = [];
+  return {
+    calls,
+    async ask(request) {
+      calls.push(request);
+      return typeof answer === 'function' ? answer(request) : answer;
+    },
+  };
+}
+
+const CONFIRM = { answers: [{ id: 'q', selected: ['确认修剪'] }] };
+const CANCEL = { answers: [{ id: 'q', selected: ['取消'] }] };
+
+/** buildConversation's three turns plus two plain ones: labels 1..5. */
+function longBench(opts = {}) {
+  const b = bench(opts);
+  for (const n of [4, 5]) {
+    b.session.append('turn/start', { turn: n });
+    b.session.append('user/message', {
+      id: `u${n}`, role: 'user', content: [{ type: 'text', text: `Q${n} 问题` }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' });
+    b.session.append('assistant/message', {
+      turn: n, step: 1, stream: [],
+      message: {
+        id: `a${n}`, role: 'assistant', content: [{ type: 'text', text: `A${n} 回答` }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+    }, { surfaceOp: 'append' });
+    b.session.append('turn/end', { turn: n, reason: { kind: 'stop' } });
+  }
+  return b;
+}
 
 await test('the model tool is registered but hidden until the switch is on', () => {
   const b = bench();
@@ -1733,20 +1797,34 @@ await test('the model tool is registered but hidden until the switch is on', () 
   const when = () => b.tool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
 
   assert.equal(when(), false, 'a session starts with the tool OFF');
-  b.command({ action: 'set_tool', enabled: true });
+  b.command({ action: 'set_tool', mode: 'ask' });
   assert.equal(when(), true);
-  b.command({ action: 'set_tool', enabled: false });
+  b.command({ action: 'set_tool', mode: 'direct' });
+  assert.equal(when(), true);
+  b.command({ action: 'set_tool', mode: 'off' });
   assert.equal(when(), false, 'the LAST set_tool wins');
+});
+
+await test('a legacy {enabled:true} grant becomes "ask", never "direct"', () => {
+  // Sessions that flipped the switch before modes existed must not gain the
+  // unreviewed write path by upgrading the plugin.
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  assert.equal(JSON.parse(b.run({ action: 'list_json' }).text).tool.mode, 'ask');
+  b.command({ action: 'set_tool', enabled: false });
+  assert.equal(JSON.parse(b.run({ action: 'list_json' }).text).tool.mode, 'off');
 });
 
 await test('the panel switch reads the same answer the tool follows', () => {
   const b = bench();
-  const off = JSON.parse(b.run({ action: 'list_json' }).text);
-  assert.deepEqual(off.tool, { name: 'trim_context', enabled: false });
-  const res = b.command({ action: 'set_tool', enabled: true });
+  assert.deepEqual(JSON.parse(b.run({ action: 'list_json' }).text).tool, {
+    name: 'trim_context', mode: 'off', enabled: false,
+  });
+  const res = b.command({ action: 'set_tool', mode: 'ask' });
   assert.equal(res.kind, 'success', res.text);
-  const on = JSON.parse(b.run({ action: 'list_json' }).text);
-  assert.deepEqual(on.tool, { name: 'trim_context', enabled: true });
+  assert.deepEqual(JSON.parse(b.run({ action: 'list_json' }).text).tool, {
+    name: 'trim_context', mode: 'ask', enabled: true,
+  });
 });
 
 await test('a fork does not inherit the switch from the session it copied', () => {
@@ -1760,7 +1838,7 @@ await test('a fork does not inherit the switch from the session it copied', () =
     data: {
       commandId: 'cmd-parent',
       name: 'trim_context',
-      args: JSON.stringify({ action: 'set_tool', enabled: true }),
+      args: JSON.stringify({ action: 'set_tool', mode: 'direct' }),
       source: { kind: 'user' },
     },
   }]);
@@ -1787,39 +1865,62 @@ await test('a fork does not inherit the switch from the session it copied', () =
   assert.deepEqual(values, [true, false]);
 });
 
-await test('the tool refuses to run once the switch is off', () => {
+await test('the tool refuses to run once the switch is off', async () => {
   const b = bench();
-  assert.throws(() => callTool(b, { action: 'list' }), /已关闭/);
-  b.command({ action: 'set_tool', enabled: true });
-  assert.doesNotThrow(() => callTool(b, { action: 'list' }));
+  assert.ok(await failure(callTool(b, { action: 'list' })), 'off must refuse');
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'list' });
+  assert.ok(typeof out.text === 'string');
 });
 
-await test('the tool lists only the turns it can trim, without conversation text', () => {
-  const b = bench();
-  b.command({ action: 'set_tool', enabled: true });
-  const out = callTool(b, { action: 'list' });
-  const parsed = JSON.parse(out.text);
+await test('the tool lists what the model needs to judge, and nothing it does not', async () => {
+  const b = bench({ writes: true });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const parsed = JSON.parse((await callTool(b, { action: 'list' })).text);
+
   assert.equal(typeof parsed.turns, 'number', 'a count, not a full catalog');
-  assert.ok(Array.isArray(parsed.trimmable));
-  assert.ok(parsed.trimmable.length > 0);
-  for (const turn of parsed.trimmable) {
-    assert.deepEqual(Object.keys(turn).sort(), ['toolCalls', 'turn', 'userSeq']);
-    assert.equal(turn.user, undefined, 'the tool result must not carry question text');
-    assert.equal(turn.assistant, undefined, 'the tool result must not carry answer text');
-  }
-
-  // Every listed row really is trimmable, and trimming works by the number given.
-  const first = parsed.trimmable[0];
-  const res = callTool(b, { action: 'trim', turn: first.turn });
-  assert.match(res.text, new RegExp(`已修剪第 ${first.turn} 轮`));
-  const after = JSON.parse(callTool(b, { action: 'list' }).text);
-  assert.equal(after.trimmable.some((t) => t.turn === first.turn), false, 'a trimmed row leaves the list');
+  assert.equal(parsed.recentProtected, 1, 'the one trimmable turn inside the window is withheld');
+  const row = parsed.trimmable.find((turn) => turn.turn === 1);
+  assert.ok(row, 'turn 1 is old enough to be offered');
+  assert.deepEqual(Object.keys(row).sort(), ['a', 'chars', 'profile', 'q', 'toolCalls', 'turn', 'userSeq', 'wrote']);
+  assert.equal(row.q, 'Q1 问题一');
+  assert.equal(row.a, 'A1 回答一');
+  assert.ok(row.chars > 0);
+  assert.deepEqual(row.profile, { write: 1 });
+  assert.deepEqual(row.wrote, ['src/app.js']);
+  assert.equal(row.user, undefined, 'the raw preview fields must not leak');
 });
 
-await test('a model trim is written, and attributed to the model', () => {
+await test('the written-file list is capped and shortened, not an absolute dump', async () => {
+  const paths = Array.from({ length: 8 }, (_, i) => `C:\\deep\\sub${i}\\file${i}.js`);
+  const b = bench({ writes: paths });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const row = JSON.parse((await callTool(b, { action: 'list' })).text)
+    .trimmable.find((turn) => turn.turn === 1);
+  assert.equal(row.wrote.length, 6, 'the cap is global, not per tool call');
+  for (const file of row.wrote) {
+    assert.equal(file.split('/').length <= 2, true, `${file} should be at most two segments`);
+  }
+});
+
+await test('the model cannot trim the turns it is still working with', async () => {
+  const b = longBench();
+  b.command({ action: 'set_tool', mode: 'direct' });
+  const listed = JSON.parse((await callTool(b, { action: 'list' })).text);
+  // Turn 3 has no tool chatter at all, so it is not a candidate either way.
+  assert.deepEqual(listed.trimmable.map((row) => row.turn), [1, 2]);
+  for (const turn of [4, 5]) {
+    const error = await failure(callTool(b, { action: 'trim', turn }));
+    assert.ok(error, `turn ${turn} must be refused`);
+    assert.match(error.message, /最近 2 轮/);
+  }
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false, 'nothing was written');
+});
+
+await test('a model trim is written, and attributed to the model', async () => {
   const b = bench();
-  b.command({ action: 'set_tool', enabled: true });
-  const out = callTool(b, { action: 'trim', turn: 1 });
+  b.command({ action: 'set_tool', mode: 'direct' });
+  const out = await callTool(b, { action: 'trim', turn: 1 });
   assert.match(out.text, /已修剪第 1 轮/);
 
   const summary = b.session.log.find((e) => e.type === 'compaction/summary');
@@ -1846,29 +1947,115 @@ await test('a user trim keeps saying the user did it', () => {
   assert.match(summary.data.summary[0].text, /用户手动/);
 });
 
-await test('the tool refuses the turn it is running inside', () => {
-  const b = bench({ leaveLastTurnOpen: true });
-  b.command({ action: 'set_tool', enabled: true });
-  const running = b.dump().find((t) => t.running);
-  assert.ok(running, 'the fixture must leave one turn open');
-  assert.throws(() => callTool(b, { action: 'trim', turn: running.label }), /进行中/);
+await test('a confirmed proposal writes, and shows its reason and cost first', async () => {
+  const questions = fakeQuestions(CONFIRM);
+  const b = bench({ questions });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turn: 1, reason: '第 1 轮是探索，结论在仓库里' });
+
+  assert.equal(questions.calls.length, 1, 'exactly one card');
+  const card = questions.calls[0].questions[0];
+  assert.match(card.question, /第 1 轮/);
+  assert.match(card.detail, /第 1 轮是探索，结论在仓库里/, 'the model\'s reason is shown');
+  assert.match(card.detail, /token/, 'the cost is shown');
+  assert.match(card.detail, /不可撤销/, 'the irreversibility is stated');
+  assert.deepEqual(card.options.map((option) => option.label), ['确认修剪', '取消']);
+
+  assert.match(out.text, /已修剪第 1 轮/);
+  assert.equal(b.row(1).trimmed, true);
+  assert.equal(b.session.log.find((e) => e.type === 'compaction/summary').data.trimmer.by, 'model');
 });
 
-await test('the tool can list and trim, but never delete or strip', () => {
+await test('a cancelled proposal writes nothing', async () => {
+  const b = bench({ questions: fakeQuestions(CANCEL) });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turn: 1 });
+  assert.match(out.text, /取消了/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+  assert.equal(b.row(1).trimmed, false);
+});
+
+await test('a skipped answer is a cancel, never a consent', async () => {
+  // The platform's question card allows skipping: empty selection, no text.
+  // Treating that as approval would trim on silence.
+  const b = bench({ questions: fakeQuestions({ answers: [{ id: 'q', selected: [] }] }) });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turn: 1 });
+  assert.match(out.text, /取消了/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('typed feedback is handed back to the model, and nothing is written', async () => {
+  const b = bench({
+    questions: fakeQuestions({ answers: [{ id: 'q', selected: [], custom: '  别剪这轮，先看看第 2 轮  ' }] }),
+  });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turn: 1 });
+  assert.match(out.text, /别剪这轮，先看看第 2 轮/, 'the feedback is echoed verbatim, trimmed');
+  assert.match(out.text, /未做任何修改/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a composition without a question service refuses instead of writing silently', async () => {
   const b = bench();
-  b.command({ action: 'set_tool', enabled: true });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const error = await failure(callTool(b, { action: 'trim', turn: 1 }));
+  assert.ok(error, 'no answerer must not degrade to an unconfirmed write');
+  assert.match(error.message, /userQuestions/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a delegated caller gets a clear refusal, not a crash', async () => {
+  const questions = fakeQuestions(() => {
+    throw Object.assign(new Error('subagent'), { code: 'DELEGATED_CALLER' });
+  });
+  const b = bench({ questions });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const error = await failure(callTool(b, { action: 'trim', turn: 1 }));
+  assert.ok(error);
+  assert.match(error.message, /子代理/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a batch proposal writes one transaction per turn', async () => {
+  const b = longBench({ questions: fakeQuestions(CONFIRM) });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turns: [1, 2] });
+  assert.match(out.text, /已修剪第 1 轮/);
+  assert.match(out.text, /已修剪第 2 轮/);
+  assert.equal(b.session.log.filter((e) => e.type === 'compaction/summary').length, 2);
+  assert.equal(b.row(1).trimmed, true);
+  assert.equal(b.row(2).trimmed, true);
+  assertRestorable(b.session.log);
+  assert.equal(b.session.compaction, null);
+});
+
+await test('dryRun prices the plan and writes nothing', async () => {
+  const b = bench({ questions: fakeQuestions(CONFIRM) });
+  b.command({ action: 'set_tool', mode: 'ask' });
+  const out = await callTool(b, { action: 'trim', turn: 1, dryRun: true });
+  assert.match(out.text, /未写入/);
+  assert.match(out.text, /token/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('the tool can list and trim, but never delete or strip', async () => {
+  const b = bench();
+  b.command({ action: 'set_tool', mode: 'direct' });
   for (const action of ['delete_turn', 'strip_injected', 'repair']) {
-    assert.throws(() => callTool(b, { action, turn: 1 }), /未知 action/, `${action} must stay UI-only`);
+    const error = await failure(callTool(b, { action, turn: 1 }));
+    assert.ok(error, `${action} must stay UI-only`);
+    assert.match(error.message, /未知 action/);
   }
   const before = b.session.surface.nodes.slice();
-  assert.throws(() => callTool(b, { action: 'delete_turn', turn: 1 }), /未知 action/);
+  await failure(callTool(b, { action: 'delete_turn', turn: 1 }));
   assert.deepEqual(b.session.surface.nodes, before, 'a refused action must not touch the surface');
 });
 
-await test('a model trim leaves a session the restore path would accept', () => {
+await test('a model trim leaves a session the restore path would accept', async () => {
   const b = bench();
-  b.command({ action: 'set_tool', enabled: true });
-  callTool(b, { action: 'trim', turn: 2 });
+  b.command({ action: 'set_tool', mode: 'direct' });
+  await callTool(b, { action: 'trim', turn: 1 });
   assertRestorable(b.session.log);
   assert.equal(b.session.compaction, null);
 });

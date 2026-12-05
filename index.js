@@ -43,15 +43,18 @@
  *   trim_tools      — collapse a turn's assistant/tool span into one answer.
  *   delete_turn     — replace a whole turn with a removal checkpoint.
  *   strip_injected  — drop a turn's injected context, keeping the question.
- *   set_tool        — allow or forbid the model's own `trim_context` tool for
- *                     THIS session (the panel's switch).
+ *   set_tool        — set the model's own `trim_context` authority for THIS
+ *                     session: off / ask / direct (the panel's switch).
  *
  * The model may call `trim_context` itself, but only `list` and `trim`, and only
- * where `set_tool` turned it on. `delete_turn` and `strip_injected` stay
- * UI-only: they are destructive, irreversible for durable carriers, and the
- * panel gates them behind a confirmation the model cannot give. The switch is a
- * command, so the model cannot grant itself the capability — command
- * invocations are not model-reachable.
+ * above `off`. In `ask` (the default once enabled) a trim is a PROPOSAL: it is
+ * shown to the user as a question card and only written on confirmation; typed
+ * feedback is handed back to the model to re-plan, and a skipped card is a
+ * cancel. `direct` skips the card and is opt-in. `delete_turn` and
+ * `strip_injected` stay UI-only: they are destructive, irreversible for durable
+ * carriers, and the panel gates them behind a confirmation the model cannot
+ * give. The switch is a command, so the model cannot grant itself authority —
+ * command invocations are not model-reachable.
  */
 
 export const name = 'dsh-context-trimmer-host';
@@ -62,7 +65,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b24-model-tool';
+const HOST_BUILD = 'b26-facts-short';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -101,6 +104,26 @@ const BY_MODEL = 'model';
 
 /** The model-facing tool this plugin registers. */
 const MODEL_TOOL = 'trim_context';
+
+/**
+ * What the switch means, in order of increasing model autonomy.
+ *
+ *   off    — the tool is absent from the step's schema. Nothing to call.
+ *   ask    — the model may PROPOSE a trim; the user confirms in a question
+ *            card. This is the default once the switch is on: the model has a
+ *            real incentive to free its own context, so the irreversible step
+ *            needs a human.
+ *   direct — the model writes without asking. Opt-in, never a default.
+ */
+const MODE_OFF = 'off';
+const MODE_ASK = 'ask';
+const MODE_DIRECT = 'direct';
+
+/** Turns at the tail the MODEL may never trim, so its own working set survives. */
+const MODEL_RECENT_PROTECTED = 2;
+
+/** How long a confirmation card stays open before the tool gives up. */
+const CONFIRM_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Injected `user/message` kinds this plugin may clear.
@@ -1452,49 +1475,174 @@ function describeTurns(session) {
  * the model as a tool result would be a 200 KB context bomb for no benefit — it
  * can only trim what `canTrim` admits, so that is all it gets, capped.
  */
+/**
+ * Tools that materialize their result outside the conversation.
+ *
+ * A turn that wrote files has its conclusion in the repository, so dropping the
+ * process loses nothing durable. `bash` is deliberately absent: it can write,
+ * but the plugin cannot tell a `git commit` from a `ls`, and guessing here would
+ * turn a heuristic into a false claim.
+ */
+const WRITE_TOOL = /^(write|edit|write_file|create_file|apply_patch|patch)$/i;
+/** Path-shaped argument keys those tools use. */
+const ARG_PATH = /"(?:file_path|filePath|path)"\s*:\s*"((?:[^"\\]|\\.){1,300})"/g;
+/** What the model may see of a question/answer; enough to tell turns apart. */
+const PREVIEW_CHARS = 60;
+/** Files listed per turn; beyond this the row stops being a summary. */
+const WROTE_LIMIT = 6;
+
+/**
+ * Last two path segments.
+ *
+ * An absolute path is 60 characters of noise in a list row and in the
+ * confirmation card; `src/app.js` identifies the file just as well, and the
+ * model only needs "this turn materialized something".
+ */
+function shortPath(value) {
+  const parts = String(value).replace(/\\/g, '/').split('/').filter((part) => part !== '');
+  if (parts.length === 0) return '';
+  return parts.slice(-2).join('/');
+}
+
+function clip(text, limit = PREVIEW_CHARS) {
+  const flat = String(text === undefined || text === null ? '' : text).replace(/\s+/g, ' ').trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+/**
+ * The newest turn number that exists, closed or open.
+ *
+ * A turn that has a `turn/start` but no question yet produces no row, so
+ * counting rows alone would under-report the tail — and the retention floor
+ * would then let the model trim what is actually the previous turn.
+ */
+function lastTurnLabel(turns, log) {
+  let last = 0;
+  for (const turn of turns) last = Math.max(last, turn.turn);
+  const open = openTurnNumber(log);
+  return open === null ? last : Math.max(last, open);
+}
+
+/**
+ * Per-turn activity the model needs to judge "can I drop this process?".
+ *
+ * `profile` says what kind of work it was (exploration vs. mutation), `wrote`
+ * says whether the result was externalized, and `chars` is the cheap size
+ * proxy used to rank candidates. Exact token pricing happens in the proposal,
+ * where the number is actually shown to the user.
+ */
+function turnFacts(log, row) {
+  const profile = {};
+  const wrote = [];
+  let chars = 0;
+  for (const ev of log) {
+    if (!ev || typeof ev.seq !== 'number' || ev.seq < row.startSeq || ev.seq > row.endSeq) continue;
+    if (ev.type === 'tool/call') {
+      const name = typeof (ev.data || {}).name === 'string' ? ev.data.name : 'tool';
+      profile[name] = (profile[name] || 0) + 1;
+      if (WRITE_TOOL.test(name) && wrote.length < WROTE_LIMIT) {
+        const args = typeof ev.data.arguments === 'string' ? ev.data.arguments : '';
+        ARG_PATH.lastIndex = 0;
+        let match;
+        while ((match = ARG_PATH.exec(args)) !== null && wrote.length < WROTE_LIMIT) {
+          const file = shortPath(match[1].replace(/\\\\/g, '\\'));
+          if (file !== '' && !wrote.includes(file)) wrote.push(file);
+        }
+      }
+      continue;
+    }
+    const message = ev.data && ev.data.message;
+    const content = message && Array.isArray(message.content) ? message.content : null;
+    if (!content) continue;
+    for (const block of content) {
+      if (!block || typeof block.text !== 'string') continue;
+      chars += block.text.length;
+      if (block.type === 'tool-call' && typeof block.name === 'string') {
+        profile[block.name] = (profile[block.name] || 0) + 1;
+      }
+    }
+  }
+  return { profile, wrote, chars };
+}
+
+/**
+ * The tool's `list` answer: only the rows the model can actually act on.
+ *
+ * Deliberately NOT the panel's dump. Handing a 1000-turn session's catalog to
+ * the model as a tool result would be a 200 KB context bomb for no benefit.
+ *
+ * The last `MODEL_RECENT_PROTECTED` turns are absent even when the panel would
+ * allow them: the model is the party that benefits from freeing its own
+ * context, so the tail — the part it is still actively working with — is
+ * removed from its reach by the plugin rather than by its own judgement.
+ */
 function modelTurnList(session) {
   const { turns } = describeTurns(session);
-  const trimmable = [];
+  const log = logEvents(session);
+  const lastLabel = lastTurnLabel(turns, log);
+  // Collect the candidates first: `turnFacts` scans the log per row, so pricing
+  // a 1000-turn session before slicing to 40 would be pure waste.
+  const candidates = [];
+  let protectedByRecency = 0;
   for (const turn of turns) {
     if (!turn.canTrim) continue;
-    trimmable.push({ turn: turn.turn, userSeq: turn.userSeq, toolCalls: turn.toolCalls });
+    if (turn.turn > lastLabel - MODEL_RECENT_PROTECTED) {
+      protectedByRecency += 1;
+      continue;
+    }
+    candidates.push(turn);
   }
   const LIMIT = 40;
+  const rows = candidates.slice(0, LIMIT).map((turn) => {
+    const facts = turnFacts(log, turn);
+    return {
+      turn: turn.turn,
+      userSeq: turn.userSeq,
+      toolCalls: turn.toolCalls,
+      chars: facts.chars,
+      q: clip(turn.user),
+      a: clip(turn.assistant),
+      profile: facts.profile,
+      ...(facts.wrote.length === 0 ? {} : { wrote: facts.wrote }),
+    };
+  });
   return JSON.stringify({
     turns: turns.length,
-    trimmable: trimmable.slice(0, LIMIT),
-    ...(trimmable.length > LIMIT ? { omitted: trimmable.length - LIMIT } : {}),
-    note: '只有 trimmable 里的轮次可以修剪；trim 时用 turn（或 userSeq）。',
+    trimmable: rows,
+    ...(candidates.length > LIMIT ? { omitted: candidates.length - LIMIT } : {}),
+    ...(protectedByRecency > 0 ? { recentProtected: protectedByRecency } : {}),
+    note: '只有 trimmable 里的轮次可以修剪；最近 ' + MODEL_RECENT_PROTECTED + ' 轮由插件保护。',
   });
 }
 
 /** What the panel's switch renders, and what the tool's availability follows. */
 function toolInfo(session) {
-  return { name: MODEL_TOOL, enabled: toolEnabled(session) };
+  const mode = toolMode(session);
+  return { name: MODEL_TOOL, mode, enabled: mode !== MODE_OFF };
+}
+
+/** Cached per-session switch answer, invalidated by any new event. */
+const TOOL_MODE = new Map();
+
+function normalizeMode(value) {
+  return value === MODE_DIRECT || value === MODE_ASK || value === MODE_OFF ? value : null;
 }
 
 /**
- * Cached "may the model trim this session?" answer.
- *
- * Keyed by `session.id` and validated against `session.seq`: any new event
- * (including the `command/run` that flips the switch) invalidates the entry, so
- * the read is O(log) only when the log actually moved.
- */
-const TOOL_FLAG = new Map();
-
-/**
- * Whether the model may call `MODEL_TOOL` in this session.
+ * What the model may do in this session.
  *
  * The switch is the LAST `set_tool` command recorded in the session's OWN log.
  * `ownEvents()` deliberately drops a fork's copied prefix: a fork is a new
  * conversation, and inheriting "the model may rewrite my context" from the
- * parent would be consent the user never gave for it.
+ * parent would be consent the user never gave for it. A legacy
+ * `{enabled:true}` (written before modes existed) maps to `ask`, never to
+ * `direct`: the dialog is the safer reading of the older grant.
  */
-function toolEnabled(session) {
-  if (!session) return false;
-  const cached = TOOL_FLAG.get(session.id);
-  if (cached && cached.seq === session.seq) return cached.enabled;
-  let enabled = false;
+function toolMode(session) {
+  if (!session) return MODE_OFF;
+  const cached = TOOL_MODE.get(session.id);
+  if (cached && cached.seq === session.seq) return cached.mode;
+  let mode = MODE_OFF;
   const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
   for (const ev of events) {
     if (!ev || ev.type !== 'command/run') continue;
@@ -1506,27 +1654,38 @@ function toolEnabled(session) {
     } catch {
       continue;
     }
-    if (parsed && parsed.action === 'set_tool') enabled = parsed.enabled === true;
+    if (!parsed || parsed.action !== 'set_tool') continue;
+    const explicit = normalizeMode(parsed.mode);
+    if (explicit !== null) mode = explicit;
+    else if (parsed.enabled === true) mode = MODE_ASK;
+    else if (parsed.enabled === false) mode = MODE_OFF;
   }
-  TOOL_FLAG.set(session.id, { seq: session.seq, enabled });
-  if (TOOL_FLAG.size > 64) TOOL_FLAG.delete(TOOL_FLAG.keys().next().value);
-  return enabled;
+  TOOL_MODE.set(session.id, { seq: session.seq, mode });
+  if (TOOL_MODE.size > 64) TOOL_MODE.delete(TOOL_MODE.keys().next().value);
+  return mode;
 }
+
+const MODE_TEXT = {
+  [MODE_OFF]: `已关闭：模型看不到 ${MODEL_TOOL}。`,
+  [MODE_ASK]: `已开启（需确认）：模型可以提议修剪，写入前会在输入区弹出确认卡片。`,
+  [MODE_DIRECT]: '已开启（直接修剪）：模型写入前不再询问，修剪不可撤销。',
+};
 
 /**
  * Flip the switch for one session.
  *
  * This handler records nothing: the command service has already appended
- * `command/run` with the raw JSON as `args`, and `toolEnabled` reads exactly
- * that. So the switch survives a restart and a re-opened session without a new
- * event type, a settings write, or a second source of truth.
+ * `command/run` with the raw JSON as `args`, and `toolMode` reads exactly that.
+ * So the switch survives a restart and a re-opened session without a new event
+ * type, a settings write, or a second source of truth.
  */
 function setTool(session, payload) {
-  const enabled = payload && payload.enabled === true;
-  TOOL_FLAG.delete(session.id);
-  return ok(enabled
-    ? `已允许模型在本会话调用 ${MODEL_TOOL}（下一次模型请求生效）。`
-    : `已禁止模型调用 ${MODEL_TOOL}。`);
+  const explicit = payload ? normalizeMode(payload.mode) : null;
+  const mode = explicit === null
+    ? (payload && payload.enabled === true ? MODE_ASK : MODE_OFF)
+    : explicit;
+  TOOL_MODE.delete(session.id);
+  return ok(`${MODE_TEXT[mode]}（下一次模型请求生效。）`);
 }
 
 /**
@@ -1600,7 +1759,7 @@ export function apply(ctx) {
         if (action === 'list_json') return listTurnsJson(session);
         if (action === 'build') return ok(`Host 构建版本：${HOST_BUILD}`);
         // The switch. It records nothing itself: the command service already
-        // appends `command/run` with this raw JSON as `args`, and `toolEnabled`
+        // appends `command/run` with this raw JSON as `args`, and `toolMode`
         // reads the LAST such record. That makes the switch durable and
         // per-session without a new event type or a settings write.
         if (action === 'set_tool') return setTool(session, payload);
@@ -1639,7 +1798,7 @@ export function apply(ctx) {
     child.effect(() => {
       try {
         return child.tools.register(modelTool(ctx), {
-          when: ({ agent }) => toolEnabled(agent && agent.session),
+          when: ({ agent }) => toolMode(agent && agent.session) !== MODE_OFF,
         });
       } catch (err) {
         // A name collision with a future harness tool must not take the command
@@ -1663,9 +1822,10 @@ function modelTool(ctx) {
   return {
     name: MODEL_TOOL,
     description:
-      '查看本会话的问答轮次，并把某一轮中间的 tool 调用与结果从模型上下文中折叠掉，' +
+      '查看本会话的问答轮次，并把某几轮中间的 tool 调用与结果从模型上下文中折叠掉，' +
       '只保留提问与最终回答。只能作用于已经结束的轮次；折叠后这些内容不再出现在后续请求里。' +
-      '先用 action=list 取得轮次号。',
+      '先用 action=list 取得轮次号。默认需要用户在确认卡片上同意才会写入；' +
+      '用户取消或跳过时不要重复提议同一组轮次。',
     // A registry-ready definition carries RAW JSON Schema here, not the
     // per-property DSL: `defineTool` is what compiles that DSL, and a bundle
     // cannot import it (the profile resolves no `@deepseek-ai/dsh-tools`).
@@ -1676,10 +1836,20 @@ function modelTool(ctx) {
         action: {
           type: 'string',
           enum: ['list', 'trim'],
-          description: 'list：列出当前可修剪的轮次；trim：折叠其中一轮。',
+          description: 'list：列出当前可修剪的轮次；trim：折叠给定的轮次。',
         },
-        turn: { type: 'integer', description: 'trim 时的轮次号，取自 list 返回的 turn。' },
+        turn: { type: 'integer', description: 'trim 单轮时的轮次号，取自 list 返回的 turn。' },
+        turns: {
+          type: 'array',
+          items: { type: 'integer' },
+          description: 'trim 多轮时的轮次号列表，一次确认、逐条执行。',
+        },
         userSeq: { type: 'integer', description: 'turn 不唯一时用它精确定位同一轮。' },
+        reason: {
+          type: 'string',
+          description: '给用户看的修剪理由，会显示在确认卡片上。写清为什么这几轮的过程可以丢。',
+        },
+        dryRun: { type: 'boolean', description: 'true 时只返回计划（含 token 估算），不写入、不弹窗。' },
       },
       required: ['action'],
     },
@@ -1694,25 +1864,218 @@ function modelTool(ctx) {
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
-    execute(args, exec) {
+    async execute(args, exec) {
       const session = exec && exec.agent && exec.agent.session;
       if (!session) throw new Error(`${MODEL_TOOL} 需要一个会话`);
       // `when` gates admission per step; this re-check covers the batch that was
-      // already admitted when the switch went off.
-      if (!toolEnabled(session)) {
+      // already admitted when the switch changed.
+      const mode = toolMode(session);
+      if (mode === MODE_OFF) {
         throw new Error('模型自主修剪已关闭：请在「上下文修剪器」面板顶部打开开关');
       }
       if (args.action === 'list') return { text: modelTurnList(session) };
       if (args.action !== 'trim') throw new Error(`未知 action：${String(args.action)}（可用 list / trim）`);
-      const log = logEvents(session);
-      const result = trimTools(session, { turn: args.turn, userSeq: args.userSeq }, {
-        ctx,
-        commandId: undefined,
-        turn: openTurnNumber(log),
-        by: BY_MODEL,
-      });
-      if (result.kind === 'error') throw new Error(result.text);
-      return { text: result.text };
+
+      const targets = modelTargets(args);
+      if (targets.length === 0) throw new Error('trim 需要 turn 或 turns（先用 list 取得轮次号）');
+
+      const plan = modelPlan(ctx, session, targets);
+      if (plan.error) throw new Error(plan.error);
+      if (args.dryRun === true) return { text: modelPlanText(plan) };
+
+      if (mode === MODE_DIRECT) return { text: modelApply(ctx, session, plan) };
+
+      const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
+      if (!questions || typeof questions.ask !== 'function') {
+        throw new Error(
+          '无法弹出确认卡片（本组合没有 userQuestions 服务）：请改用面板修剪，'
+          + '或在面板把开关设为「直接修剪」。',
+        );
+      }
+      const answer = await askTrimConfirmation(questions, exec, plan, args.reason);
+      if (answer.kind === 'feedback') {
+        return {
+          text: `用户没有确认，并给出了意见（本次未做任何修改）：${answer.text}\n`
+            + '请按这条意见重新判断；不要重复提议同一组轮次。',
+        };
+      }
+      if (answer.kind === 'timeout') return { text: '用户没有在 10 分钟内确认，本次修剪已放弃。' };
+      if (answer.kind !== 'confirm') return { text: '用户取消了本次修剪，未做任何修改。' };
+      return { text: modelApply(ctx, session, plan) };
     },
   };
+}
+
+/** `turn` / `turns` / `userSeq` → the target list `findTurn` understands. */
+function modelTargets(args) {
+  const targets = [];
+  if (Array.isArray(args.turns)) {
+    for (const turn of args.turns) {
+      if (Number.isSafeInteger(turn)) targets.push({ turn });
+    }
+  }
+  if (Number.isSafeInteger(args.turn)) targets.push({ turn: args.turn });
+  if (targets.length === 0 && Number.isSafeInteger(args.userSeq)) targets.push({ userSeq: args.userSeq });
+  return targets;
+}
+
+/**
+ * Resolve and price a proposal WITHOUT writing anything.
+ *
+ * Every target is planned against the current surface, so an impossible
+ * proposal is refused before the user is asked. The retention floor is checked
+ * here as well as in `list`: `turn` is model-supplied and may name a protected
+ * turn the list never offered.
+ */
+function modelPlan(ctx, session, targets) {
+  const { turns } = describeTurns(session);
+  const log = logEvents(session);
+  const trims = trimmerIndex(log);
+  const plan = surfacePlan(session);
+  const blocked = transactionBlocker(log);
+  if (blocked) return { error: blocked };
+  const lastLabel = lastTurnLabel(turns, log);
+  const seen = new Set();
+  const items = [];
+  for (const target of targets) {
+    const group = findTurn(session, plan.index.nodes, target, log, trims);
+    if (!group) {
+      return { error: `没有找到第 ${target.turn === undefined ? target.userSeq : target.turn} 轮（可能已被移除或修剪）；先用 list 确认。` };
+    }
+    if (group.label > lastLabel - MODEL_RECENT_PROTECTED) {
+      return { error: `第 ${group.label} 轮属于最近 ${MODEL_RECENT_PROTECTED} 轮，插件保护它不被模型修剪。` };
+    }
+    if (seen.has(group.userSeq)) continue;
+    seen.add(group.userSeq);
+    const planned = planTrim(session, plan, group, trims, BY_MODEL);
+    if (planned.error) return { error: planned.error };
+    const row = turns.find((turn) => turn.turn === group.label) || {};
+    items.push({
+      group,
+      planned,
+      tokens: shadowedTokens(ctx, session, planned.shadowed, log),
+      facts: turnFacts(log, {
+        startSeq: typeof row.startSeq === 'number' ? row.startSeq : -1,
+        endSeq: typeof row.endSeq === 'number' ? row.endSeq : -1,
+      }),
+      q: clip(row.user),
+      a: clip(row.assistant),
+    });
+  }
+  return { items };
+}
+
+/** The plan as text: used by `dryRun` and as the tool's no-dialog fallback. */
+function modelPlanText(plan) {
+  const lines = plan.items.map((item) => {
+    const parts = [`第 ${item.group.label} 轮`, `${item.planned.shadowed.length} 个节点`, `约 ${item.tokens} token`];
+    if (item.facts.wrote.length > 0) parts.push(`写过 ${item.facts.wrote.join('、')}`);
+    return `- ${parts.join(' · ')}`;
+  });
+  return `计划（未写入）：\n${lines.join('\n')}`;
+}
+
+/** Human-facing detail for the confirmation card. */
+function modelPlanDetail(plan, reason) {
+  const lines = [];
+  if (typeof reason === 'string' && reason.trim() !== '') {
+    lines.push(`理由：${clip(reason, 600)}`, '');
+  }
+  lines.push('建议修剪：');
+  for (const item of plan.items) {
+    const parts = [`第 ${item.group.label} 轮`, `${item.planned.shadowed.length} 个节点`, `约 ${item.tokens} token`];
+    if (item.facts.wrote.length > 0) parts.push(`写过 ${item.facts.wrote.join('、')}`);
+    lines.push(`- ${parts.join(' · ')}`);
+    if (item.q !== '') lines.push(`  问：${item.q}`);
+    if (item.a !== '') lines.push(`  答：${item.a}`);
+  }
+  lines.push(
+    '',
+    '确认后：这些工具调用过程不再进入后续请求，提问与最终回答保留。',
+    '此操作不可撤销（日志仍在，但表面不会再展开）。',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Show the proposal as a question card and read the decision.
+ *
+ * The platform's question card always offers a free-text answer next to the
+ * options, which is exactly the three-way choice asked for: an option confirms,
+ * an option cancels, and typing anything is feedback the model must re-plan
+ * with. A skipped answer arrives as an EMPTY selection with no text — that is
+ * treated as cancel, never as consent.
+ */
+async function askTrimConfirmation(questions, exec, plan, reason) {
+  const controls = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controls.abort();
+  }, CONFIRM_TIMEOUT_MS);
+  const forward = () => controls.abort();
+  if (exec.signal && typeof exec.signal.addEventListener === 'function') {
+    exec.signal.addEventListener('abort', forward);
+  }
+  const labels = plan.items.map((item) => item.group.label).join('、');
+  try {
+    const answer = await questions.ask({
+      questions: [{
+        id: `trim-${plan.items.map((item) => item.group.userSeq).join('-')}`,
+        header: '确认修剪',
+        question: `按建议修剪第 ${labels} 轮的上下文？`,
+        detail: modelPlanDetail(plan, reason),
+        options: [
+          { label: '确认修剪', description: '写入压缩事务；这些工具过程不再进入后续请求' },
+          { label: '取消', description: '不做任何修改' },
+        ],
+      }],
+      ...(exec.agent === undefined ? {} : { agent: exec.agent }),
+      signal: controls.signal,
+    });
+    const item = (answer.answers || []).find((entry) => entry && Array.isArray(entry.selected)) || {};
+    const custom = typeof item.custom === 'string' ? item.custom.trim() : '';
+    if (custom !== '') return { kind: 'feedback', text: custom };
+    if ((item.selected || []).includes('确认修剪')) return { kind: 'confirm' };
+    return { kind: 'cancel' };
+  } catch (error) {
+    if (timedOut) return { kind: 'timeout' };
+    const code = error && error.code;
+    if (code === 'DELEGATED_CALLER') {
+      throw new Error('子代理里无法弹出确认卡片：请在主会话里修剪，或把开关设为「直接修剪」。');
+    }
+    if (code === 'NO_PROVIDER') {
+      throw new Error('没有可用的确认界面（没有客户端接收提问）：请用面板修剪。');
+    }
+    if (code === 'ASK_ABORTED') return { kind: 'cancel' };
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (exec.signal && typeof exec.signal.removeEventListener === 'function') {
+      exec.signal.removeEventListener('abort', forward);
+    }
+  }
+}
+
+/**
+ * Write the planned transactions, one atomic batch each.
+ *
+ * `trimTools` re-plans against the CURRENT surface for every target, which is
+ * what makes a confirmation taken minutes ago safe: if the target moved or a
+ * bracket opened while the card was up, that target fails and says why instead
+ * of writing a span computed from a stale surface.
+ */
+function modelApply(ctx, session, plan) {
+  const results = [];
+  for (const item of plan.items) {
+    const log = logEvents(session);
+    const result = trimTools(session, { userSeq: item.group.userSeq }, {
+      ctx,
+      commandId: undefined,
+      turn: openTurnNumber(log),
+      by: BY_MODEL,
+    });
+    results.push(result.kind === 'success' ? result.text : `第 ${item.group.label} 轮失败：${result.text}`);
+  }
+  return results.join('\n');
 }

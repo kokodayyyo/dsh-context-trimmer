@@ -257,6 +257,14 @@ window.__ModuleLoader__.load({
     const LEGACY_DELETE_KIND = 'context-trimmer-removed';
     const LEGACY_INJECT_KIND = 'context-trimmer-stripped';
 
+    /** The three positions of the model-tool switch (mirrors the Host's modes). */
+    const TOOL_MODE_LABEL = { off: '关', ask: '需确认', direct: '直接' };
+    const TOOL_MODE_TITLE = {
+      off: '模型看不到 trim_context。点击允许它提议修剪',
+      ask: '模型可以提议修剪，写入前会弹出确认卡片（推荐）。点击改为直接修剪',
+      direct: '模型不再询问就写入，且不可撤销。点击关闭',
+    };
+
     /**
      * Injected kinds this panel offers to clear, split by durability.
      *
@@ -1122,6 +1130,18 @@ window.__ModuleLoader__.load({
         color: '#047857',
         fontWeight: 600,
       },
+      // "ask" is deliberately not green: writes still need the user, so the
+      // colour must not read as "already allowed to do it".
+      switchAsk: {
+        padding: '2px 8px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        border: '1px solid rgba(245,158,11,0.45)',
+        background: 'rgba(245,158,11,0.12)',
+        color: '#b45309',
+        fontWeight: 600,
+      },
       note: { fontSize: '11px', color: 'var(--dsw-alias-text-muted, #94a3b8)' },
       err: {
         padding: '6px 8px',
@@ -1201,7 +1221,9 @@ window.__ModuleLoader__.load({
       // re-reads the log), so the button renders what the last dump said — and
       // stays disabled when the dump carries no `tool` at all (an older Host).
       const toolStatus = usingHost && host.state.tool ? host.state.tool : null;
-      const toolOn = Boolean(toolStatus && toolStatus.enabled);
+      const toolMode = toolStatus && (toolStatus.mode === 'ask' || toolStatus.mode === 'direct')
+        ? toolStatus.mode
+        : 'off';
       // The Host dump carries no conversation text on purpose (it is persisted as
       // `command/done.text` in the session log). Previews come from the loaded
       // window, matched by `userSeq`; a row outside the window simply has none.
@@ -1375,22 +1397,23 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Flip the model-tool switch for THIS session.
+       * Cycle the model-tool switch: 关 → 需确认 → 直接 → 关.
        *
        * The command writes nothing itself: the Host derives the state from the
        * `command/run` record the command service appends. So there is no second
        * copy to drift, and `setTick` re-reads the Host's answer instead of
        * trusting the click.
        */
-      async function toggleTool() {
+      async function cycleTool() {
         if (busy || !toolStatus) return;
-        const next = !toolOn;
+        const order = ['off', 'ask', 'direct'];
+        const next = order[(order.indexOf(toolMode) + 1) % order.length];
         setFeedback(null);
         setManual(null);
         setBusy(true);
         setCommandCutoff(Date.now());
         try {
-          const line = '/trim_context ' + JSON.stringify({ action: 'set_tool', enabled: next });
+          const line = '/trim_context ' + JSON.stringify({ action: 'set_tool', mode: next });
           const res = await run(line);
           if (res && res.matched === false) {
             setFeedback({
@@ -1400,10 +1423,12 @@ window.__ModuleLoader__.load({
             return;
           }
           setFeedback({
-            kind: 'ok',
-            text: next
-              ? '已开启：模型在下一次请求起可以调用 trim_context 修剪本会话。'
-              : '已关闭：模型不再看到 trim_context，已发出的调用会被拒绝。',
+            kind: next === 'off' ? 'ok' : 'warn',
+            text: next === 'off'
+              ? '已关闭：模型不再看到 trim_context。'
+              : next === 'ask'
+                ? '已开启：模型只能提议修剪，写入前会在输入区弹出确认卡片。'
+                : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
           });
           setTick((x) => x + 1);
         } catch (err) {
@@ -1548,16 +1573,18 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             role: 'switch',
-            'aria-checked': toolOn ? 'true' : 'false',
-            style: { ...(toolOn ? S.switchOn : S.switchOff), marginLeft: 'auto' },
+            'aria-checked': toolMode === 'off' ? 'false' : 'true',
+            'aria-label': `模型修剪：${TOOL_MODE_LABEL[toolMode]}（点击切换）`,
+            style: {
+              ...(toolMode === 'direct' ? S.switchOn : toolMode === 'ask' ? S.switchAsk : S.switchOff),
+              marginLeft: 'auto',
+            },
             disabled: busy || !toolStatus,
             title: !toolStatus
               ? 'Host 没有返回开关状态（Host 半部分可能是旧版本）：重启 DSH 后再试'
-              : toolOn
-                ? '模型可以在下一步调用 trim_context 折叠本会话的工具过程。点击关闭'
-                : '模型看不到 trim_context。点击允许它在下一步修剪本会话',
-            onClick: toggleTool,
-          }, toolOn ? '模型可修剪 · 开' : '模型可修剪 · 关'),
+              : TOOL_MODE_TITLE[toolMode],
+            onClick: cycleTool,
+          }, `模型修剪 · ${TOOL_MODE_LABEL[toolMode]}`),
           h('button', {
             type: 'button',
             style: { ...S.btn, marginLeft: '4px' },
