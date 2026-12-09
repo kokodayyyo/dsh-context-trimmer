@@ -43,18 +43,23 @@
  *   trim_tools      — collapse a turn's assistant/tool span into one answer.
  *   delete_turn     — replace a whole turn with a removal checkpoint.
  *   strip_injected  — drop a turn's injected context, keeping the question.
- *   set_tool        — set the model's own `trim_context` authority for THIS
- *                     session: off / ask / direct (the panel's switch).
+ *   set_tool        — set ONE model capability's authority for this session:
+ *                     { tool: 'trim' | 'delete', mode: off | ask | direct }.
+ *                     Absent `tool` means `trim` (the older shape).
  *
- * The model may call `trim_context` itself, but only `list` and `trim`, and only
- * above `off`. In `ask` (the default once enabled) a trim is a PROPOSAL: it is
- * shown to the user as a question card and only written on confirmation; typed
- * feedback is handed back to the model to re-plan, and a skipped card is a
- * cancel. `direct` skips the card and is opt-in. `delete_turn` and
- * `strip_injected` stay UI-only: they are destructive, irreversible for durable
- * carriers, and the panel gates them behind a confirmation the model cannot
- * give. The switch is a command, so the model cannot grant itself authority —
- * command invocations are not model-reachable.
+ * The model gets two separately switched tools, `trim_context` and
+ * `delete_turn`. A switch at `off` removes that tool's definition from the
+ * step's schema entirely, so it costs no tokens and cannot be called. In `ask`
+ * (the default once enabled) an action is a PROPOSAL: it is shown to the user
+ * as a question card and only written on confirmation; typed feedback is handed
+ * back to the model to re-plan, and a skipped card is a cancel. `direct` skips
+ * the card and is opt-in. Either way the model may only act on turns older than
+ * the retention window, and never on the turn it is running inside.
+ *
+ * `strip_injected` stays UI-only: clearing a durable carrier removes guidance
+ * for the rest of the session, which is a decision about the user's setup rather
+ * than about context size. The switches are commands, so the model cannot grant
+ * itself authority — command invocations are not model-reachable.
  */
 
 export const name = 'dsh-context-trimmer-host';
@@ -65,7 +70,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b26-facts-short';
+const HOST_BUILD = 'b27-delete-tool';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -102,24 +107,57 @@ const TRIM_NOTE_BY_MODEL = '（本轮的工具调用过程已由模型折叠，�
 const BY_USER = 'user';
 const BY_MODEL = 'model';
 
-/** The model-facing tool this plugin registers. */
+/** The model-facing tools this plugin registers. */
 const MODEL_TOOL = 'trim_context';
+const DELETE_TOOL = 'delete_turn';
 
 /**
- * What the switch means, in order of increasing model autonomy.
+ * The two model-facing capabilities.
+ *
+ * They are separate TOOLS, not two actions of one tool, because each switch
+ * must hide only its own capability. `when` can only hide a whole definition,
+ * so a shared tool would confront the model with a `delete` action it is not
+ * allowed to call whenever only trimming is enabled — a token cost plus a trap.
+ *
+ * One table keeps the five places that must agree (list, plan, cost, card,
+ * write) from drifting apart.
+ */
+const CAPABILITY = {
+  trim: {
+    tool: MODEL_TOOL,
+    action: 'trim',
+    /** Chinese verb used in every message and in the switch label. */
+    noun: '修剪',
+    listKey: 'trimmable',
+    can: 'canTrim',
+    plan: (session, plan, group, trims) => planTrim(session, plan, group, trims, BY_MODEL),
+  },
+  delete: {
+    tool: DELETE_TOOL,
+    action: 'delete',
+    noun: '删除',
+    listKey: 'deletable',
+    can: 'canDelete',
+    plan: (session, plan, group, trims) => planDelete(session, plan, group, trims),
+  },
+};
+
+/**
+ * What a switch means, in order of increasing model autonomy.
  *
  *   off    — the tool is absent from the step's schema. Nothing to call.
- *   ask    — the model may PROPOSE a trim; the user confirms in a question
- *            card. This is the default once the switch is on: the model has a
- *            real incentive to free its own context, so the irreversible step
- *            needs a human.
+ *   ask    — the model may PROPOSE; the user confirms in a question card. This
+ *            is the default once a switch is on: the model has a real incentive
+ *            to free its own context, so the irreversible step needs a human.
  *   direct — the model writes without asking. Opt-in, never a default.
+ *
+ * Two independent switches (trim / delete) share this vocabulary.
  */
 const MODE_OFF = 'off';
 const MODE_ASK = 'ask';
 const MODE_DIRECT = 'direct';
 
-/** Turns at the tail the MODEL may never trim, so its own working set survives. */
+/** Turns at the tail the MODEL may never touch, so its working set survives. */
 const MODEL_RECENT_PROTECTED = 2;
 
 /** How long a confirmation card stays open before the tool gives up. */
@@ -1278,6 +1316,7 @@ function deleteTurn(session, payload, env) {
   const blocked = transactionBlocker(log);
   if (blocked) return fail(blocked);
 
+  const by = env.by === BY_MODEL ? BY_MODEL : BY_USER;
   const planned = planDelete(session, plan, group, trims);
   if (planned.error) return fail(planned.error);
 
@@ -1288,11 +1327,18 @@ function deleteTurn(session, payload, env) {
     startSeq: plan.index.nodes[planned.span.start],
     endSeq: plan.index.nodes[planned.span.end],
     shadowed: planned.shadowed,
-    content: [{ type: 'text', text: `（原第 ${group.label} 轮问答已由用户手动移除，内容已从上下文中移除）` }],
-    summary: `用户手动移除第 ${group.label} 轮问答（折叠 ${planned.shadowed.length} 个表面节点）`,
+    content: [{
+      type: 'text',
+      text: by === BY_MODEL
+        ? `（原第 ${group.label} 轮问答已由模型移除，内容已从上下文中移除）`
+        : `（原第 ${group.label} 轮问答已由用户手动移除，内容已从上下文中移除）`,
+    }],
+    summary: (by === BY_MODEL ? '模型按用户开启的能力移除' : '用户手动移除') +
+      `第 ${group.label} 轮问答（折叠 ${planned.shadowed.length} 个表面节点）`,
     mode: REMOVE_MODE,
     label: group.label,
     userSeq: group.userSeq,
+    by,
   });
 
   return ok(
@@ -1446,6 +1492,7 @@ function listTurnsJson(session) {
     turns: turns.map(({ user, assistant, ...rest }) => rest),
     blocked,
     tool: toolInfo(session),
+    deleteTool: deleteToolInfo(session),
   }));
 }
 
@@ -1575,8 +1622,13 @@ function turnFacts(log, row) {
  * allow them: the model is the party that benefits from freeing its own
  * context, so the tail — the part it is still actively working with — is
  * removed from its reach by the plugin rather than by its own judgement.
+ *
+ * Each tool lists its own capability, so a session with only one switch on
+ * still gets a usable list: a `delete` proposal must not depend on the trim
+ * switch being enabled.
  */
-function modelTurnList(session) {
+function modelTurnList(session, kind = 'trim') {
+  const cap = CAPABILITY[kind];
   const { turns } = describeTurns(session);
   const log = logEvents(session);
   const lastLabel = lastTurnLabel(turns, log);
@@ -1585,7 +1637,7 @@ function modelTurnList(session) {
   const candidates = [];
   let protectedByRecency = 0;
   for (const turn of turns) {
-    if (!turn.canTrim) continue;
+    if (!turn[cap.can]) continue;
     if (turn.turn > lastLabel - MODEL_RECENT_PROTECTED) {
       protectedByRecency += 1;
       continue;
@@ -1608,20 +1660,25 @@ function modelTurnList(session) {
   });
   return JSON.stringify({
     turns: turns.length,
-    trimmable: rows,
+    [cap.listKey]: rows,
     ...(candidates.length > LIMIT ? { omitted: candidates.length - LIMIT } : {}),
     ...(protectedByRecency > 0 ? { recentProtected: protectedByRecency } : {}),
-    note: '只有 trimmable 里的轮次可以修剪；最近 ' + MODEL_RECENT_PROTECTED + ' 轮由插件保护。',
+    note: `只有 ${cap.listKey} 里的轮次可以${cap.noun}；最近 ${MODEL_RECENT_PROTECTED} 轮由插件保护。`,
   });
 }
 
-/** What the panel's switch renders, and what the tool's availability follows. */
+/** What a switch renders, and what each tool's availability follows. */
 function toolInfo(session) {
   const mode = toolMode(session);
   return { name: MODEL_TOOL, mode, enabled: mode !== MODE_OFF };
 }
 
-/** Cached per-session switch answer, invalidated by any new event. */
+function deleteToolInfo(session) {
+  const mode = toolMode(session, 'delete');
+  return { name: DELETE_TOOL, mode, enabled: mode !== MODE_OFF };
+}
+
+/** Cached per-session switch answers, invalidated by any new event. */
 const TOOL_MODE = new Map();
 
 function normalizeMode(value) {
@@ -1629,20 +1686,34 @@ function normalizeMode(value) {
 }
 
 /**
- * What the model may do in this session.
+ * One `set_tool` payload → the mode it records, or null when it records none.
+ *
+ * `tool` is absent in commands written before the delete tool existed; those
+ * belong to `trim`, which was the only capability then. A legacy
+ * `{enabled:true}` maps to `ask`, never to `direct`: the card is the safer
+ * reading of an older grant, and no stored log can prove more than that.
+ */
+function resolveMode(parsed) {
+  const explicit = normalizeMode(parsed.mode);
+  if (explicit !== null) return explicit;
+  if (parsed.enabled === true) return MODE_ASK;
+  if (parsed.enabled === false) return MODE_OFF;
+  return null;
+}
+
+/**
+ * Read both switches out of the session's OWN log, once per new event.
  *
  * The switch is the LAST `set_tool` command recorded in the session's OWN log.
  * `ownEvents()` deliberately drops a fork's copied prefix: a fork is a new
  * conversation, and inheriting "the model may rewrite my context" from the
- * parent would be consent the user never gave for it. A legacy
- * `{enabled:true}` (written before modes existed) maps to `ask`, never to
- * `direct`: the dialog is the safer reading of the older grant.
+ * parent would be consent the user never gave for it.
  */
-function toolMode(session) {
-  if (!session) return MODE_OFF;
+function toolModeCache(session) {
   const cached = TOOL_MODE.get(session.id);
-  if (cached && cached.seq === session.seq) return cached.mode;
-  let mode = MODE_OFF;
+  if (cached && cached.seq === session.seq) return cached;
+  let trim = MODE_OFF;
+  let erase = MODE_OFF;
   const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
   for (const ev of events) {
     if (!ev || ev.type !== 'command/run') continue;
@@ -1655,24 +1726,38 @@ function toolMode(session) {
       continue;
     }
     if (!parsed || parsed.action !== 'set_tool') continue;
-    const explicit = normalizeMode(parsed.mode);
-    if (explicit !== null) mode = explicit;
-    else if (parsed.enabled === true) mode = MODE_ASK;
-    else if (parsed.enabled === false) mode = MODE_OFF;
+    const mode = resolveMode(parsed);
+    if (mode === null) continue;
+    if (parsed.tool === 'delete') erase = mode;
+    else trim = mode;
   }
-  TOOL_MODE.set(session.id, { seq: session.seq, mode });
+  const entry = { seq: session.seq, trim, delete: erase };
+  TOOL_MODE.set(session.id, entry);
   if (TOOL_MODE.size > 64) TOOL_MODE.delete(TOOL_MODE.keys().next().value);
-  return mode;
+  return entry;
+}
+
+function toolMode(session, kind = 'trim') {
+  if (!session) return MODE_OFF;
+  const entry = toolModeCache(session);
+  return kind === 'delete' ? entry.delete : entry.trim;
 }
 
 const MODE_TEXT = {
-  [MODE_OFF]: `已关闭：模型看不到 ${MODEL_TOOL}。`,
-  [MODE_ASK]: `已开启（需确认）：模型可以提议修剪，写入前会在输入区弹出确认卡片。`,
-  [MODE_DIRECT]: '已开启（直接修剪）：模型写入前不再询问，修剪不可撤销。',
+  trim: {
+    [MODE_OFF]: `已关闭：模型看不到 ${MODEL_TOOL}。`,
+    [MODE_ASK]: '已开启（需确认）：模型可以提议修剪，写入前会在输入区弹出确认卡片。',
+    [MODE_DIRECT]: '已开启（直接修剪）：模型写入前不再询问，修剪不可撤销。',
+  },
+  delete: {
+    [MODE_OFF]: `已关闭：模型看不到 ${DELETE_TOOL}。`,
+    [MODE_ASK]: '已开启（需确认）：模型可以提议删除整轮问答，写入前会弹出确认卡片。',
+    [MODE_DIRECT]: '已开启（直接删除）：模型不再询问就删除整轮问答（含你的提问），不可撤销。',
+  },
 };
 
 /**
- * Flip the switch for one session.
+ * Flip one switch for one session.
  *
  * This handler records nothing: the command service has already appended
  * `command/run` with the raw JSON as `args`, and `toolMode` reads exactly that.
@@ -1680,12 +1765,10 @@ const MODE_TEXT = {
  * type, a settings write, or a second source of truth.
  */
 function setTool(session, payload) {
-  const explicit = payload ? normalizeMode(payload.mode) : null;
-  const mode = explicit === null
-    ? (payload && payload.enabled === true ? MODE_ASK : MODE_OFF)
-    : explicit;
+  const kind = payload && payload.tool === 'delete' ? 'delete' : 'trim';
+  const mode = (payload && resolveMode(payload)) || MODE_OFF;
   TOOL_MODE.delete(session.id);
-  return ok(`${MODE_TEXT[mode]}（下一次模型请求生效。）`);
+  return ok(`${MODE_TEXT[kind][mode]}（下一次模型请求生效。）`);
 }
 
 /**
@@ -1792,67 +1875,59 @@ export function apply(ctx) {
   });
 
   // Optional child: a composition without the tool registry keeps the command
-  // half. `when` is what makes the switch real — a disabled tool is absent from
+  // half. `when` is what makes a switch real — a disabled tool is absent from
   // the step's schema, so it costs no tokens and cannot be called at all.
   ctx.inject(['tools'], (child) => {
     child.effect(() => {
-      try {
-        return child.tools.register(modelTool(ctx), {
-          when: ({ agent }) => toolMode(agent && agent.session) !== MODE_OFF,
-        });
-      } catch (err) {
-        // A name collision with a future harness tool must not take the command
-        // half down with it: the panel is still the primary interface.
-        if (typeof console !== 'undefined') console.error('[context-trimmer] tool registration failed:', err);
-        return () => {};
+      const disposers = [];
+      for (const kind of Object.keys(CAPABILITY)) {
+        try {
+          disposers.push(child.tools.register(modelTool(ctx, kind), {
+            when: ({ agent }) => toolMode(agent && agent.session, kind) !== MODE_OFF,
+          }));
+        } catch (err) {
+          // A name collision with a future harness tool must not take the command
+          // half down with it: the panel is still the primary interface. One tool
+          // failing must not take the other down either.
+          if (typeof console !== 'undefined') {
+            console.error(`[context-trimmer] ${kind} tool registration failed:`, err);
+          }
+        }
       }
+      return () => {
+        for (const dispose of disposers) {
+          try {
+            dispose();
+          } catch {
+            /* ignore */
+          }
+        }
+      };
     });
   });
 }
 
 /**
- * The model-facing half of「只留问答」.
+ * The model-facing tools.
  *
- * Only `list` and `trim` are reachable here. `delete_turn` and `strip_injected`
- * stay UI-only: deleting a turn erases evidence irreversibly, and clearing a
- * durable carrier removes guidance for the rest of the session — both need the
- * confirmation dialog the panel shows and a tool cannot.
+ * `trim` and `delete` are one implementation parameterised by capability, but
+ * two separately registered tools: each switch must remove only its own
+ * definition from the step's schema.
+ *
+ * `strip_injected` stays UI-only: clearing a durable carrier removes guidance
+ * for the rest of the session, which is a decision about the user's setup, not
+ * about context size.
  */
-function modelTool(ctx) {
+function modelTool(ctx, kind) {
+  const cap = CAPABILITY[kind];
   return {
-    name: MODEL_TOOL,
-    description:
-      '查看本会话的问答轮次，并把某几轮中间的 tool 调用与结果从模型上下文中折叠掉，' +
-      '只保留提问与最终回答。只能作用于已经结束的轮次；折叠后这些内容不再出现在后续请求里。' +
-      '先用 action=list 取得轮次号。默认需要用户在确认卡片上同意才会写入；' +
-      '用户取消或跳过时不要重复提议同一组轮次。',
+    name: cap.tool,
+    description: toolDescription(kind),
     // A registry-ready definition carries RAW JSON Schema here, not the
     // per-property DSL: `defineTool` is what compiles that DSL, and a bundle
     // cannot import it (the profile resolves no `@deepseek-ai/dsh-tools`).
     // `ToolsService.register` projects `parameters` straight onto the wire.
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'trim'],
-          description: 'list：列出当前可修剪的轮次；trim：折叠给定的轮次。',
-        },
-        turn: { type: 'integer', description: 'trim 单轮时的轮次号，取自 list 返回的 turn。' },
-        turns: {
-          type: 'array',
-          items: { type: 'integer' },
-          description: 'trim 多轮时的轮次号列表，一次确认、逐条执行。',
-        },
-        userSeq: { type: 'integer', description: 'turn 不唯一时用它精确定位同一轮。' },
-        reason: {
-          type: 'string',
-          description: '给用户看的修剪理由，会显示在确认卡片上。写清为什么这几轮的过程可以丢。',
-        },
-        dryRun: { type: 'boolean', description: 'true 时只返回计划（含 token 估算），不写入、不弹窗。' },
-      },
-      required: ['action'],
-    },
+    parameters: toolParameters(kind),
     output: {
       // Raw JSON Schema too — `required` belongs to the OBJECT, not to the
       // property (`defineTool` compiles the DSL form into exactly this).
@@ -1865,45 +1940,102 @@ function modelTool(ctx) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args, exec) {
-      const session = exec && exec.agent && exec.agent.session;
-      if (!session) throw new Error(`${MODEL_TOOL} 需要一个会话`);
-      // `when` gates admission per step; this re-check covers the batch that was
-      // already admitted when the switch changed.
-      const mode = toolMode(session);
-      if (mode === MODE_OFF) {
-        throw new Error('模型自主修剪已关闭：请在「上下文修剪器」面板顶部打开开关');
-      }
-      if (args.action === 'list') return { text: modelTurnList(session) };
-      if (args.action !== 'trim') throw new Error(`未知 action：${String(args.action)}（可用 list / trim）`);
-
-      const targets = modelTargets(args);
-      if (targets.length === 0) throw new Error('trim 需要 turn 或 turns（先用 list 取得轮次号）');
-
-      const plan = modelPlan(ctx, session, targets);
-      if (plan.error) throw new Error(plan.error);
-      if (args.dryRun === true) return { text: modelPlanText(plan) };
-
-      if (mode === MODE_DIRECT) return { text: modelApply(ctx, session, plan) };
-
-      const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
-      if (!questions || typeof questions.ask !== 'function') {
-        throw new Error(
-          '无法弹出确认卡片（本组合没有 userQuestions 服务）：请改用面板修剪，'
-          + '或在面板把开关设为「直接修剪」。',
-        );
-      }
-      const answer = await askTrimConfirmation(questions, exec, plan, args.reason);
-      if (answer.kind === 'feedback') {
-        return {
-          text: `用户没有确认，并给出了意见（本次未做任何修改）：${answer.text}\n`
-            + '请按这条意见重新判断；不要重复提议同一组轮次。',
-        };
-      }
-      if (answer.kind === 'timeout') return { text: '用户没有在 10 分钟内确认，本次修剪已放弃。' };
-      if (answer.kind !== 'confirm') return { text: '用户取消了本次修剪，未做任何修改。' };
-      return { text: modelApply(ctx, session, plan) };
+      return runModelAction(ctx, exec, kind, args);
     },
   };
+}
+
+/** What each tool promises. The two differ in what they take away. */
+function toolDescription(kind) {
+  if (kind === 'delete') {
+    return '查看本会话的问答轮次，并把某些整轮问答（提问与回答一起）从模型上下文中移除，'
+      + '只留一行占位说明。只能作用于已经结束的轮次；删除后这些内容不再出现在后续请求里，'
+      + '且不可撤销。先用 action=list 取得可删除的轮次号。'
+      + '默认需要用户在确认卡片上同意才会写入；用户取消或跳过时不要重复提议同一组轮次。';
+  }
+  return '查看本会话的问答轮次，并把某几轮中间的 tool 调用与结果从模型上下文中折叠掉，'
+    + '只保留提问与最终回答。只能作用于已经结束的轮次；折叠后这些内容不再出现在后续请求里。'
+    + '先用 action=list 取得轮次号。默认需要用户在确认卡片上同意才会写入；'
+    + '用户取消或跳过时不要重复提议同一组轮次。';
+}
+
+/** The schema of one tool. Both share every parameter; only the verbs differ. */
+function toolParameters(kind) {
+  const cap = CAPABILITY[kind];
+  const effect = kind === 'delete' ? '删除给定的整轮问答。' : '折叠给定的轮次。';
+  return {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['list', cap.action],
+        description: `list：列出当前可${cap.noun}的轮次；${cap.action}：${effect}`,
+      },
+      turn: { type: 'integer', description: `${cap.action} 单轮时的轮次号，取自 list 返回的 turn。` },
+      turns: {
+        type: 'array',
+        items: { type: 'integer' },
+        description: `${cap.action} 多轮时的轮次号列表，一次确认、逐条执行。`,
+      },
+      userSeq: { type: 'integer', description: 'turn 不唯一时用它精确定位同一轮。' },
+      reason: {
+        type: 'string',
+        description: kind === 'delete'
+          ? '给用户看的删除理由，会显示在确认卡片上。写清为什么这轮问答可以整段丢掉。'
+          : '给用户看的修剪理由，会显示在确认卡片上。写清为什么这几轮的过程可以丢。',
+      },
+      dryRun: { type: 'boolean', description: 'true 时只返回计划（含 token 估算），不写入、不弹窗。' },
+    },
+    required: ['action'],
+  };
+}
+
+/**
+ * The shared body of both tools.
+ *
+ * Everything that could write is behind `mode`: `direct` writes now, `ask`
+ * shows the card, `off` refuses (the step may already have been assembled when
+ * the switch moved). The plan is always recomputed against the current surface.
+ */
+async function runModelAction(ctx, exec, kind, args) {
+  const cap = CAPABILITY[kind];
+  const session = exec && exec.agent && exec.agent.session;
+  if (!session) throw new Error(`${cap.tool} 需要一个会话`);
+  const mode = toolMode(session, kind);
+  if (mode === MODE_OFF) {
+    throw new Error(`模型自主${cap.noun}已关闭：请在「上下文修剪器」面板顶部打开开关`);
+  }
+  if (args.action === 'list') return { text: modelTurnList(session, kind) };
+  if (args.action !== cap.action) {
+    throw new Error(`未知 action：${String(args.action)}（可用 list / ${cap.action}）`);
+  }
+
+  const targets = modelTargets(args);
+  if (targets.length === 0) throw new Error(`${cap.action} 需要 turn 或 turns（先用 list 取得轮次号）`);
+
+  const plan = modelPlan(ctx, session, targets, kind);
+  if (plan.error) throw new Error(plan.error);
+  if (args.dryRun === true) return { text: modelPlanText(plan, kind) };
+
+  if (mode === MODE_DIRECT) return { text: modelApply(ctx, session, plan, kind) };
+
+  const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
+  if (!questions || typeof questions.ask !== 'function') {
+    throw new Error(
+      `无法弹出确认卡片（本组合没有 userQuestions 服务）：请改用面板${cap.noun}，`
+      + `或在面板把开关设为「直接${cap.noun}」。`,
+    );
+  }
+  const answer = await askConfirmation(questions, exec, plan, args.reason, kind);
+  if (answer.kind === 'feedback') {
+    return {
+      text: `用户没有确认，并给出了意见（本次未做任何修改）：${answer.text}\n`
+        + '请按这条意见重新判断；不要重复提议同一组轮次。',
+    };
+  }
+  if (answer.kind === 'timeout') return { text: `用户没有在 10 分钟内确认，本次${cap.noun}已放弃。` };
+  if (answer.kind !== 'confirm') return { text: `用户取消了本次${cap.noun}，未做任何修改。` };
+  return { text: modelApply(ctx, session, plan, kind) };
 }
 
 /** `turn` / `turns` / `userSeq` → the target list `findTurn` understands. */
@@ -1927,7 +2059,8 @@ function modelTargets(args) {
  * here as well as in `list`: `turn` is model-supplied and may name a protected
  * turn the list never offered.
  */
-function modelPlan(ctx, session, targets) {
+function modelPlan(ctx, session, targets, kind = 'trim') {
+  const cap = CAPABILITY[kind];
   const { turns } = describeTurns(session);
   const log = logEvents(session);
   const trims = trimmerIndex(log);
@@ -1943,11 +2076,11 @@ function modelPlan(ctx, session, targets) {
       return { error: `没有找到第 ${target.turn === undefined ? target.userSeq : target.turn} 轮（可能已被移除或修剪）；先用 list 确认。` };
     }
     if (group.label > lastLabel - MODEL_RECENT_PROTECTED) {
-      return { error: `第 ${group.label} 轮属于最近 ${MODEL_RECENT_PROTECTED} 轮，插件保护它不被模型修剪。` };
+      return { error: `第 ${group.label} 轮属于最近 ${MODEL_RECENT_PROTECTED} 轮，插件保护它不被模型${cap.noun}。` };
     }
     if (seen.has(group.userSeq)) continue;
     seen.add(group.userSeq);
-    const planned = planTrim(session, plan, group, trims, BY_MODEL);
+    const planned = cap.plan(session, plan, group, trims);
     if (planned.error) return { error: planned.error };
     const row = turns.find((turn) => turn.turn === group.label) || {};
     items.push({
@@ -1966,22 +2099,30 @@ function modelPlan(ctx, session, targets) {
 }
 
 /** The plan as text: used by `dryRun` and as the tool's no-dialog fallback. */
-function modelPlanText(plan) {
+function modelPlanText(plan, kind = 'trim') {
+  const cap = CAPABILITY[kind];
   const lines = plan.items.map((item) => {
     const parts = [`第 ${item.group.label} 轮`, `${item.planned.shadowed.length} 个节点`, `约 ${item.tokens} token`];
     if (item.facts.wrote.length > 0) parts.push(`写过 ${item.facts.wrote.join('、')}`);
     return `- ${parts.join(' · ')}`;
   });
-  return `计划（未写入）：\n${lines.join('\n')}`;
+  return `计划（未写入，${cap.noun}）：\n${lines.join('\n')}`;
 }
 
-/** Human-facing detail for the confirmation card. */
-function modelPlanDetail(plan, reason) {
+/**
+ * Human-facing detail for the confirmation card.
+ *
+ * A delete card shows the question and the answer verbatim-ish: those are
+ * exactly what disappears, so the user must see them before agreeing. A trim
+ * card shows them too, but its closing line promises they survive.
+ */
+function modelPlanDetail(plan, reason, kind = 'trim') {
+  const cap = CAPABILITY[kind];
   const lines = [];
   if (typeof reason === 'string' && reason.trim() !== '') {
     lines.push(`理由：${clip(reason, 600)}`, '');
   }
-  lines.push('建议修剪：');
+  lines.push(`建议${cap.noun}：`);
   for (const item of plan.items) {
     const parts = [`第 ${item.group.label} 轮`, `${item.planned.shadowed.length} 个节点`, `约 ${item.tokens} token`];
     if (item.facts.wrote.length > 0) parts.push(`写过 ${item.facts.wrote.join('、')}`);
@@ -1989,11 +2130,11 @@ function modelPlanDetail(plan, reason) {
     if (item.q !== '') lines.push(`  问：${item.q}`);
     if (item.a !== '') lines.push(`  答：${item.a}`);
   }
-  lines.push(
-    '',
-    '确认后：这些工具调用过程不再进入后续请求，提问与最终回答保留。',
-    '此操作不可撤销（日志仍在，但表面不会再展开）。',
-  );
+  lines.push('');
+  lines.push(kind === 'delete'
+    ? '确认后：这一轮的提问与回答一起从模型上下文中移除，只留一行占位说明。'
+    : '确认后：这些工具调用过程不再进入后续请求，提问与最终回答保留。');
+  lines.push('此操作不可撤销（日志仍在，但表面不会再展开）。');
   return lines.join('\n');
 }
 
@@ -2006,7 +2147,9 @@ function modelPlanDetail(plan, reason) {
  * with. A skipped answer arrives as an EMPTY selection with no text — that is
  * treated as cancel, never as consent.
  */
-async function askTrimConfirmation(questions, exec, plan, reason) {
+async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
+  const cap = CAPABILITY[kind];
+  const confirm = `确认${cap.noun}`;
   const controls = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -2021,12 +2164,19 @@ async function askTrimConfirmation(questions, exec, plan, reason) {
   try {
     const answer = await questions.ask({
       questions: [{
-        id: `trim-${plan.items.map((item) => item.group.userSeq).join('-')}`,
-        header: '确认修剪',
-        question: `按建议修剪第 ${labels} 轮的上下文？`,
-        detail: modelPlanDetail(plan, reason),
+        id: `${cap.action}-${plan.items.map((item) => item.group.userSeq).join('-')}`,
+        header: `确认${cap.noun}`,
+        question: kind === 'delete'
+          ? `按建议删除第 ${labels} 轮的问答？`
+          : `按建议修剪第 ${labels} 轮的上下文？`,
+        detail: modelPlanDetail(plan, reason, kind),
         options: [
-          { label: '确认修剪', description: '写入压缩事务；这些工具过程不再进入后续请求' },
+          {
+            label: confirm,
+            description: kind === 'delete'
+              ? '写入压缩事务；这一轮的提问与回答都不再进入后续请求'
+              : '写入压缩事务；这些工具过程不再进入后续请求',
+          },
           { label: '取消', description: '不做任何修改' },
         ],
       }],
@@ -2036,16 +2186,16 @@ async function askTrimConfirmation(questions, exec, plan, reason) {
     const item = (answer.answers || []).find((entry) => entry && Array.isArray(entry.selected)) || {};
     const custom = typeof item.custom === 'string' ? item.custom.trim() : '';
     if (custom !== '') return { kind: 'feedback', text: custom };
-    if ((item.selected || []).includes('确认修剪')) return { kind: 'confirm' };
+    if ((item.selected || []).includes(confirm)) return { kind: 'confirm' };
     return { kind: 'cancel' };
   } catch (error) {
     if (timedOut) return { kind: 'timeout' };
     const code = error && error.code;
     if (code === 'DELEGATED_CALLER') {
-      throw new Error('子代理里无法弹出确认卡片：请在主会话里修剪，或把开关设为「直接修剪」。');
+      throw new Error(`子代理里无法弹出确认卡片：请在主会话里${cap.noun}，或把开关设为「直接${cap.noun}」。`);
     }
     if (code === 'NO_PROVIDER') {
-      throw new Error('没有可用的确认界面（没有客户端接收提问）：请用面板修剪。');
+      throw new Error(`没有可用的确认界面（没有客户端接收提问）：请用面板${cap.noun}。`);
     }
     if (code === 'ASK_ABORTED') return { kind: 'cancel' };
     throw error;
@@ -2060,16 +2210,17 @@ async function askTrimConfirmation(questions, exec, plan, reason) {
 /**
  * Write the planned transactions, one atomic batch each.
  *
- * `trimTools` re-plans against the CURRENT surface for every target, which is
+ * Both writers re-plan against the CURRENT surface for every target, which is
  * what makes a confirmation taken minutes ago safe: if the target moved or a
  * bracket opened while the card was up, that target fails and says why instead
  * of writing a span computed from a stale surface.
  */
-function modelApply(ctx, session, plan) {
+function modelApply(ctx, session, plan, kind = 'trim') {
+  const write = kind === 'delete' ? deleteTurn : trimTools;
   const results = [];
   for (const item of plan.items) {
     const log = logEvents(session);
-    const result = trimTools(session, { userSeq: item.group.userSeq }, {
+    const result = write(session, { userSeq: item.group.userSeq }, {
       ctx,
       commandId: undefined,
       turn: openTurnNumber(log),

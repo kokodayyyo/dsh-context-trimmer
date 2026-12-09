@@ -164,7 +164,12 @@ function harness(session) {
     });
     return invoke(payload);
   };
-  return { invoke, command, tool: registered[0] };
+  return {
+    invoke,
+    command,
+    tool: registered.find((t) => t.def.name === 'trim_context'),
+    deleteTool: registered.find((t) => t.def.name === 'delete_turn'),
+  };
 }
 
 const results = [];
@@ -384,28 +389,88 @@ await test('a model trim written inside an open step still restores', async () =
   assert.equal(start.data.turn, 3);
 });
 
+await test('a model delete written inside an open step still restores', async () => {
+  // Same hazard as the trim above, but the replacement spans a whole turn
+  // (question included), so the surface loses a `user/message` node while a
+  // step is open. The restore path must still accept the bracket.
+  const session = buildSession();
+  const { command, deleteTool } = harness(session);
+  assert.ok(deleteTool, 'the plugin must register the delete tool');
+
+  session.append('turn/start', { turn: 3 });
+  session.append('step/start', { turn: 3, step: 1 });
+  session.append('assistant/message', {
+    turn: 3, step: 1, stream: [],
+    message: {
+      id: asstId(), role: 'assistant',
+      content: [{ type: 'tool-call', id: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('tool/call', { turn: 3, step: 1, callId: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' });
+
+  assert.equal(deleteTool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), false);
+  command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  assert.equal(deleteTool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), true);
+
+  const before = [...session.surface.nodes];
+  const result = await deleteTool.def.execute({ action: 'delete', turn: 1 }, {
+    agent: { session },
+    signal: new AbortController().signal,
+    callId: 'c-del',
+  });
+  assert.match(result.text, /移除第 1 轮问答/);
+  assert.equal([...session.surface.nodes].length < before.length, true);
+
+  session.append('tool/result', {
+    turn: 3, step: 1,
+    message: {
+      id: 'r-del', role: 'tool', toolCallId: 'c-del',
+      content: [{ type: 'text', text: result.text }], source: { kind: 'tool', callId: 'c-del' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 3, step: 1, stream: [],
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn: 3, step: 1 });
+  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+
+  const summary = [...session.snapshotEvents()].find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.equal(summary.data.trimmer.mode, 'remove');
+});
+
 await test('the model tool definition is registry-ready for the real tool service', () => {
   // `ToolsService.register` validates only `output`; `parameters` goes straight
   // to the wire. A definition shaped like the `defineTool` DSL (per-property
   // entries with `required: true`) would therefore be accepted and then sent as
   // a malformed schema — the model would see garbage. Check the real projectors.
   const session = buildSession();
-  const { tool } = harness(session);
+  const { tool, deleteTool } = harness(session);
   assert.ok(tool, 'the plugin must register the model-facing tool');
+  assert.ok(deleteTool, 'the plugin must register the delete tool');
   assert.equal(tool.def.parameters.type, 'object');
   assert.deepEqual(tool.def.parameters.required, ['action']);
   assert.deepEqual(tool.def.parameters.properties.action.enum, ['list', 'trim']);
+  assert.deepEqual(deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
 
   if (tools === null) {
     console.log('     (dsh-tools not found: skipped the registry projection check)');
     return;
   }
-  tools.assertSupportedJsonSchema(tool.def.parameters);
-  tools.assertSupportedJsonSchema(tool.def.output.schema);
-  const projected = tools.projectToolSchema(tool.def, true);
-  assert.deepEqual(projected.parameters, tool.def.parameters, 'parameters must survive schema projection');
-  assert.equal(typeof tool.def.output.render, 'function');
+  for (const def of [tool.def, deleteTool.def]) {
+    tools.assertSupportedJsonSchema(def.parameters);
+    tools.assertSupportedJsonSchema(def.output.schema);
+    const projected = tools.projectToolSchema(def, true);
+    assert.deepEqual(projected.parameters, def.parameters, `parameters must survive schema projection (${def.name})`);
+    assert.equal(typeof def.output.render, 'function');
+  }
   assert.equal(tool.def.name, 'trim_context');
+  assert.equal(deleteTool.def.name, 'delete_turn');
 });
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);

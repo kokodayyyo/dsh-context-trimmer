@@ -257,12 +257,19 @@ window.__ModuleLoader__.load({
     const LEGACY_DELETE_KIND = 'context-trimmer-removed';
     const LEGACY_INJECT_KIND = 'context-trimmer-stripped';
 
-    /** The three positions of the model-tool switch (mirrors the Host's modes). */
+    /** The three positions of each model switch (mirrors the Host's modes). */
     const TOOL_MODE_LABEL = { off: '关', ask: '需确认', direct: '直接' };
-    const TOOL_MODE_TITLE = {
-      off: '模型看不到 trim_context。点击允许它提议修剪',
-      ask: '模型可以提议修剪，写入前会弹出确认卡片（推荐）。点击改为直接修剪',
-      direct: '模型不再询问就写入，且不可撤销。点击关闭',
+    const TOOL_TITLE = {
+      trim: {
+        off: '模型看不到 trim_context。点击允许它提议修剪',
+        ask: '模型可以提议修剪，写入前会弹出确认卡片（推荐）。点击改为直接修剪',
+        direct: '模型不再询问就写入，且不可撤销。点击关闭',
+      },
+      delete: {
+        off: '模型看不到 delete_turn。点击允许它提议删除整轮问答',
+        ask: '模型可以提议删除整轮问答（含你的提问），写入前会弹出确认卡片。点击改为直接删除',
+        direct: '模型不再询问就删除整轮问答（含你的提问），不可撤销。点击关闭',
+      },
     };
 
     /**
@@ -894,7 +901,7 @@ window.__ModuleLoader__.load({
 
     function useHostTurns(params) {
       const { sessionId, enabled, refreshKey, getWindow, run } = params;
-      const [state, setState] = React.useState({ status: 'idle', turns: null, build: null, tool: null, error: '' });
+      const [state, setState] = React.useState({ status: 'idle', turns: null, build: null, tool: null, deleteTool: null, error: '' });
       const busy = React.useRef(false);
       /** Whether a forced refresh arrived while a load was in flight. */
       const queued = React.useRef(false);
@@ -921,7 +928,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         // A different session invalidates whatever the previous fetch returns.
         generation.current += 1;
-        setState({ status: 'idle', turns: null, build: null, tool: null, error: '' });
+        setState({ status: 'idle', turns: null, build: null, tool: null, deleteTool: null, error: '' });
       }, [sessionId]);
 
       const load = React.useCallback(async (force) => {
@@ -943,7 +950,7 @@ window.__ModuleLoader__.load({
           const cached = sessionKey && !force ? hostTurnCache.get(sessionKey) : undefined;
           if (cached && beforeTail !== null && cached.head === beforeTail) {
             if (live()) {
-              setState({ status: 'ready', turns: cached.turns, build: cached.build, tool: cached.tool ?? null, error: '' });
+              setState({ status: 'ready', turns: cached.turns, build: cached.build, tool: cached.tool ?? null, deleteTool: cached.deleteTool ?? null, error: '' });
             }
             return;
           }
@@ -977,14 +984,15 @@ window.__ModuleLoader__.load({
           const dump = found.dump;
           const build = typeof dump.build === 'string' ? dump.build : null;
           const tool = dump.tool && typeof dump.tool === 'object' ? dump.tool : null;
+          const deleteTool = dump.deleteTool && typeof dump.deleteTool === 'object' ? dump.deleteTool : null;
           if (sessionKey) {
             const head = windowTailSeq(getWindowRef.current ? getWindowRef.current() : null);
-            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool });
+            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool, deleteTool });
             if (hostTurnCache.size > 32) {
               hostTurnCache.delete(hostTurnCache.keys().next().value);
             }
           }
-          setState({ status: 'ready', turns: dump.turns, build, tool, error: '' });
+          setState({ status: 'ready', turns: dump.turns, build, tool, deleteTool, error: '' });
         } catch (err) {
           if (live()) setState((prev) => ({ ...prev, status: 'error', error: errText(err) }));
         } finally {
@@ -1142,6 +1150,17 @@ window.__ModuleLoader__.load({
         color: '#b45309',
         fontWeight: 600,
       },
+      // A direct DELETE is red, never green: it removes the user's question too.
+      switchDanger: {
+        padding: '2px 8px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        border: '1px solid rgba(239,68,68,0.45)',
+        background: 'rgba(239,68,68,0.12)',
+        color: '#b91c1c',
+        fontWeight: 600,
+      },
       note: { fontSize: '11px', color: 'var(--dsw-alias-text-muted, #94a3b8)' },
       err: {
         padding: '6px 8px',
@@ -1216,13 +1235,19 @@ window.__ModuleLoader__.load({
         run,
       });
       const usingHost = Array.isArray(host.state.turns);
-      // The switch reflects the HOST's answer only. A local optimistic value
+      // The switches reflect the HOST's answer only. A local optimistic value
       // would be a promise the Host may not keep (a fork starts off, a restart
-      // re-reads the log), so the button renders what the last dump said — and
-      // stays disabled when the dump carries no `tool` at all (an older Host).
+      // re-reads the log), so each button renders what the last dump said — and
+      // stays disabled when the dump carries no entry at all (an older Host).
       const toolStatus = usingHost && host.state.tool ? host.state.tool : null;
       const toolMode = toolStatus && (toolStatus.mode === 'ask' || toolStatus.mode === 'direct')
         ? toolStatus.mode
+        : 'off';
+      // `deleteTool` is absent on a Host older than the delete tool: the button
+      // then renders disabled rather than pretending the switch exists.
+      const deleteStatus = usingHost && host.state.deleteTool ? host.state.deleteTool : null;
+      const deleteMode = deleteStatus && (deleteStatus.mode === 'ask' || deleteStatus.mode === 'direct')
+        ? deleteStatus.mode
         : 'off';
       // The Host dump carries no conversation text on purpose (it is persisted as
       // `command/done.text` in the session log). Previews come from the loaded
@@ -1397,23 +1422,31 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Cycle the model-tool switch: 关 → 需确认 → 直接 → 关.
+       * Cycle one model switch: 关 → 需确认 → 直接 → 关.
        *
        * The command writes nothing itself: the Host derives the state from the
        * `command/run` record the command service appends. So there is no second
        * copy to drift, and `setTick` re-reads the Host's answer instead of
        * trusting the click.
        */
-      async function cycleTool() {
-        if (busy || !toolStatus) return;
+      async function cycleTool(kind) {
+        const isDelete = kind === 'delete';
+        const status = isDelete ? deleteStatus : toolStatus;
+        const mode = isDelete ? deleteMode : toolMode;
+        if (busy || !status) return;
         const order = ['off', 'ask', 'direct'];
-        const next = order[(order.indexOf(toolMode) + 1) % order.length];
+        const next = order[(order.indexOf(mode) + 1) % order.length];
+        const noun = isDelete ? '删除' : '修剪';
         setFeedback(null);
         setManual(null);
         setBusy(true);
         setCommandCutoff(Date.now());
         try {
-          const line = '/trim_context ' + JSON.stringify({ action: 'set_tool', mode: next });
+          const line = '/trim_context ' + JSON.stringify({
+            action: 'set_tool',
+            tool: isDelete ? 'delete' : 'trim',
+            mode: next,
+          });
           const res = await run(line);
           if (res && res.matched === false) {
             setFeedback({
@@ -1425,10 +1458,12 @@ window.__ModuleLoader__.load({
           setFeedback({
             kind: next === 'off' ? 'ok' : 'warn',
             text: next === 'off'
-              ? '已关闭：模型不再看到 trim_context。'
+              ? `已关闭：模型不再看到 ${isDelete ? 'delete_turn' : 'trim_context'}。`
               : next === 'ask'
-                ? '已开启：模型只能提议修剪，写入前会在输入区弹出确认卡片。'
-                : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
+                ? `已开启：模型只能提议${noun}，写入前会在输入区弹出确认卡片。`
+                : isDelete
+                  ? '已开启「直接删除」：模型不再询问就删除整轮问答（含你的提问），且不可撤销。'
+                  : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
           });
           setTick((x) => x + 1);
         } catch (err) {
@@ -1582,9 +1617,26 @@ window.__ModuleLoader__.load({
             disabled: busy || !toolStatus,
             title: !toolStatus
               ? 'Host 没有返回开关状态（Host 半部分可能是旧版本）：重启 DSH 后再试'
-              : TOOL_MODE_TITLE[toolMode],
-            onClick: cycleTool,
+              : TOOL_TITLE.trim[toolMode],
+            onClick: () => cycleTool('trim'),
           }, `模型修剪 · ${TOOL_MODE_LABEL[toolMode]}`),
+          h('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': deleteMode === 'off' ? 'false' : 'true',
+            'aria-label': `模型删除：${TOOL_MODE_LABEL[deleteMode]}（点击切换）`,
+            style: {
+              // A direct delete is red, not green: it removes the user's own
+              // question, and the colour must not read as "just another trim".
+              ...(deleteMode === 'direct' ? S.switchDanger : deleteMode === 'ask' ? S.switchAsk : S.switchOff),
+              marginLeft: '4px',
+            },
+            disabled: busy || !deleteStatus,
+            title: !deleteStatus
+              ? 'Host 没有返回删除开关状态（Host 半部分可能是旧版本）：重启 DSH 后再试'
+              : TOOL_TITLE.delete[deleteMode],
+            onClick: () => cycleTool('delete'),
+          }, `模型删除 · ${TOOL_MODE_LABEL[deleteMode]}`),
           h('button', {
             type: 'button',
             style: { ...S.btn, marginLeft: '4px' },

@@ -481,7 +481,7 @@ function bench(opts = {}) {
     });
     return run(payload);
   };
-  return { session, run, command, dump, row, act, registered, tool: registered[0] };
+  return { session, run, command, dump, row, act, registered, tool: registered[0], deleteTool: registered[1] };
 }
 
 const results = [];
@@ -1850,19 +1850,25 @@ await test('a fork does not inherit the switch from the session it copied', () =
 
   const cases = [parent, forked];
   const values = cases.map((session) => {
-    let tool = null;
+    const tools = [];
     mod.apply({
       commands: { register: () => () => {} },
       sessions: { get: () => session },
       inject: (deps, cb) => {
         if (!deps.includes('tools')) return;
-        cb({ tools: { register: (def, options) => { tool = { def, options }; return () => {}; } }, effect: (fn) => fn() });
+        cb({ tools: { register: (def, options) => { tools.push({ def, options }); return () => {}; } }, effect: (fn) => fn() });
       },
       effect: () => () => {},
     });
-    return tool.options.when({ agent: { session } });
+    const trimTool = tools.find((t) => t.def.name === 'trim_context');
+    const deleteTool = tools.find((t) => t.def.name === 'delete_turn');
+    return [
+      trimTool.options.when({ agent: { session } }),
+      deleteTool.options.when({ agent: { session } }),
+    ];
   });
-  assert.deepEqual(values, [true, false]);
+  // Both switches were granted in the parent's log; the fork inherits neither.
+  assert.deepEqual(values, [[true, false], [false, false]]);
 });
 
 await test('the tool refuses to run once the switch is off', async () => {
@@ -2059,6 +2065,249 @@ await test('a model trim leaves a session the restore path would accept', async 
   assertRestorable(b.session.log);
   assert.equal(b.session.compaction, null);
 });
+
+/* ------------------------------------------------------ model delete tool */
+
+const DELETE_CONFIRM = { answers: [{ id: 'q', selected: ['确认删除'] }] };
+const callDeleteTool = (bench, args) => bench.deleteTool.def.execute(args, {
+  agent: { session: bench.session },
+  signal: new AbortController().signal,
+  callId: 'call-model-delete',
+});
+
+/** buildConversation plus two more closed turns, so the retention window leaves room. */
+function deleteBench(opts = {}) {
+  const b = bench(opts.leaveLastTurnOpen === true ? { ...opts, leaveLastTurnOpen: false } : opts);
+  for (const n of [4, 5]) {
+    b.session.append('turn/start', { turn: n });
+    b.session.append('user/message', {
+      id: `u${n}`, role: 'user', content: [{ type: 'text', text: `Q${n} 问题` }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' });
+    b.session.append('assistant/message', {
+      turn: n, step: 1, stream: [],
+      message: {
+        id: `a${n}`, role: 'assistant', content: [{ type: 'text', text: `A${n} 回答` }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+    }, { surfaceOp: 'append' });
+    b.session.append('turn/end', { turn: n, reason: { kind: 'stop' } });
+  }
+  if (opts.leaveLastTurnOpen === true) {
+    // A question whose turn never ended: the last group, so `running` is true.
+    b.session.append('turn/start', { turn: 6 });
+    b.session.append('user/message', {
+      id: 'u6', role: 'user', content: [{ type: 'text', text: 'Q6 问题' }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' });
+    b.session.append('assistant/message', {
+      turn: 6, step: 1, stream: [],
+      message: {
+        id: 'a6', role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c6', name: 'read', arguments: '{"path":"x"}' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+    }, { surfaceOp: 'append' });
+    b.session.append('tool/call', { turn: 6, step: 1, callId: 'c6', name: 'read', arguments: '{"path":"x"}' });
+  }
+  return b;
+}
+
+await test('the delete tool is a separate tool, hidden until its OWN switch is on', async () => {
+  const b = bench();
+  assert.equal(b.tool.def.name, 'trim_context');
+  assert.equal(b.deleteTool.def.name, 'delete_turn');
+  assert.deepEqual(b.deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
+  const trimWhen = () => b.tool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
+  const deleteWhen = () => b.deleteTool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
+
+  assert.deepEqual([trimWhen(), deleteWhen()], [false, false], 'both start off');
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
+  assert.deepEqual([trimWhen(), deleteWhen()], [true, false], 'the trim switch must not enable delete');
+
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  assert.deepEqual([trimWhen(), deleteWhen()], [true, true]);
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
+  assert.deepEqual([trimWhen(), deleteWhen()], [false, true], 'the delete switch must not depend on trim');
+});
+
+await test('a legacy {enabled:true} grants trim only, never delete', async () => {
+  const b = bench();
+  b.command({ action: 'set_tool', enabled: true });
+  const json = JSON.parse(b.run({ action: 'list_json' }).text);
+  assert.equal(json.tool.mode, 'ask');
+  assert.equal(json.deleteTool.mode, 'off');
+  assert.equal(json.deleteTool.name, 'delete_turn');
+});
+
+await test('the delete tool refuses to run once its switch is off', async () => {
+  // `when` gates admission per step, but a batch already admitted when the user
+  // flipped the switch still reaches `execute`. That call must refuse too.
+  const b = bench();
+  assert.ok(await failure(callDeleteTool(b, { action: 'list' })), 'off must refuse');
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+  const out = await callDeleteTool(b, { action: 'list' });
+  assert.ok(typeof out.text === 'string');
+
+  // A trim grant must not open the delete tool's execute path either.
+  const other = bench();
+  other.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  const error = await failure(callDeleteTool(other, { action: 'list' }));
+  assert.ok(error);
+  assert.match(error.message, /已关闭/);
+});
+
+await test('the delete tool lists only what it may delete, and never the protected tail', async () => {
+  const b = deleteBench();
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  const parsed = JSON.parse((await callDeleteTool(b, { action: 'list' })).text);
+  assert.deepEqual(parsed.deletable.map((row) => row.turn), [1, 2, 3]);
+  assert.equal(parsed.trimmable, undefined, 'each tool lists its own capability only');
+  const first = parsed.deletable[0];
+  assert.equal(first.q, 'Q1 问题一');
+  assert.equal(first.a, 'A1 回答一');
+  assert.equal(parsed.recentProtected, 2);
+});
+
+await test('a model delete shows the card, then writes an attributed removal', async () => {
+  const questions = fakeQuestions(DELETE_CONFIRM);
+  const b = deleteBench({ questions });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+  const out = await callDeleteTool(b, { action: 'delete', turn: 1, reason: '这轮只是为了核对版本号' });
+
+  assert.equal(questions.calls.length, 1);
+  const card = questions.calls[0].questions[0];
+  assert.equal(card.header, '确认删除');
+  assert.match(card.question, /删除第 1 轮的问答/);
+  assert.match(card.detail, /这轮只是为了核对版本号/);
+  assert.match(card.detail, /问：Q1 问题一/, 'the question that disappears is shown');
+  assert.match(card.detail, /答：A1 回答一/);
+  assert.match(card.detail, /提问与回答一起/);
+  assert.match(card.detail, /不可撤销/);
+  assert.deepEqual(card.options.map((option) => option.label), ['确认删除', '取消']);
+
+  assert.match(out.text, /移除第 1 轮问答/);
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.equal(summary.data.trimmer.mode, 'remove');
+  assert.match(summary.data.summary[0].text, /模型按用户开启的能力移除/);
+  const checkpoint = b.session.log.find(
+    (e) => e.type === 'user/message' && (e.data.source || {}).kind === 'compact-checkpoint',
+  );
+  assert.match(checkpoint.data.content[0].text, /已由模型移除/);
+  assert.doesNotMatch(checkpoint.data.content[0].text, /用户手动/);
+  assert.equal(b.row(1).removed, true);
+  assertRestorable(b.session.log);
+});
+
+await test('cancelling or skipping a delete writes nothing', async () => {
+  for (const answer of [
+    { answers: [{ id: 'q', selected: ['取消'] }] },
+    { answers: [{ id: 'q', selected: [] }] },
+    { answers: [] },
+  ]) {
+    const b = deleteBench({ questions: fakeQuestions(answer) });
+    b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+    const out = await callDeleteTool(b, { action: 'delete', turn: 1 });
+    assert.match(out.text, /取消|没有.*确认/);
+    assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+    assert.equal(b.row(1).removed, false);
+  }
+});
+
+await test('typed feedback on a delete is handed back, and nothing is removed', async () => {
+  const b = deleteBench({
+    questions: fakeQuestions({ answers: [{ id: 'q', selected: [], custom: '别删这轮，删第 2 轮' }] }),
+  });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+  const out = await callDeleteTool(b, { action: 'delete', turn: 1 });
+  assert.match(out.text, /别删这轮，删第 2 轮/);
+  assert.match(out.text, /未做任何修改/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a direct delete needs no card and refuses the protected tail', async () => {
+  const questions = fakeQuestions(DELETE_CONFIRM);
+  const b = deleteBench({ questions });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  const out = await callDeleteTool(b, { action: 'delete', turn: 2 });
+  assert.match(out.text, /移除第 2 轮问答/);
+  assert.equal(questions.calls.length, 0, 'direct must not ask');
+
+  const before = [...b.session.surface.nodes];
+  for (const turn of [4, 5]) {
+    const error = await failure(callDeleteTool(b, { action: 'delete', turn }));
+    assert.ok(error, `turn ${turn} is inside the retention window`);
+    assert.match(error.message, /最近 2 轮/);
+  }
+  assert.deepEqual([...b.session.surface.nodes], before, 'refusals must not touch the surface');
+});
+
+await test('the delete tool cannot run in the turn that is still open', async () => {
+  const b = deleteBench({ leaveLastTurnOpen: true });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  const running = b.dump().find((t) => t.running);
+  assert.ok(running, 'the fixture must leave one turn open');
+
+  // Two guards stand in the way, and BOTH must hold: the retention window (the
+  // open turn is always the newest) and the planner's running check. Accept
+  // either message, but require that nothing was written.
+  const error = await failure(callDeleteTool(b, { action: 'delete', turn: running.label }));
+  assert.ok(error);
+  assert.match(error.message, /最近 2 轮|进行中/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+
+  // The panel path (no retention floor) must still refuse it as running.
+  const panel = b.act('delete_turn', running.label);
+  assert.equal(panel.kind, 'error');
+  assert.match(panel.text, /进行中/);
+});
+
+await test('dryRun on a delete prices it and writes nothing', async () => {
+  const b = deleteBench({ questions: fakeQuestions(DELETE_CONFIRM) });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+  const out = await callDeleteTool(b, { action: 'delete', turn: 1, dryRun: true });
+  assert.match(out.text, /未写入/);
+  assert.match(out.text, /删除/);
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('the two tools never borrow each other\'s action', async () => {
+  const b = deleteBench({ questions: fakeQuestions(DELETE_CONFIRM) });
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+
+  const trimError = await failure(callTool(b, { action: 'delete', turn: 1 }));
+  assert.ok(trimError);
+  assert.match(trimError.message, /未知 action/);
+
+  const deleteError = await failure(callDeleteTool(b, { action: 'trim', turn: 1 }));
+  assert.ok(deleteError);
+  assert.match(deleteError.message, /未知 action/);
+
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a batch delete writes one transaction per turn and stays restorable', async () => {
+  const b = deleteBench({ questions: fakeQuestions(DELETE_CONFIRM) });
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
+  const out = await callDeleteTool(b, { action: 'delete', turns: [1, 2] });
+  assert.match(out.text, /移除第 1 轮问答/);
+  assert.match(out.text, /移除第 2 轮问答/);
+  assert.equal(b.session.log.filter((e) => e.type === 'compaction/summary').length, 2);
+  assert.equal(b.row(1).removed, true);
+  assert.equal(b.row(2).removed, true);
+  assertRestorable(b.session.log);
+});
+
+await test('a user delete still records the user as the author', () => {
+  const b = bench();
+  b.act('delete_turn', 1);
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'user');
+  assert.match(summary.data.summary[0].text, /用户手动移除/);
+});
+
 
 /* ---------------------------------------------------------------- summary */
 const failed = results.filter((ok) => !ok).length;

@@ -6,9 +6,9 @@
 - 每次修剪写成一个 **DSH 原生 compaction 事务**（`compaction/start → summary → compact-checkpoint → end`），不是自定义标记。
 - 面板的每个按钮都由 **Host 亲自预判**；不可能点的按钮会禁用并在 tooltip 里说明原因。
 - 支持 fork / 子会话，也支持「刚被自动压缩过」的会话。
-- 2.3 起可以选择让**模型自己**做「只留问答」；2.4 起是三档开关（关 / 需确认 / 直接），「需确认」档会先弹卡片写明要剪哪几轮与理由。
+- 2.3 起可以选择让**模型自己**做「只留问答」；2.4 起带确认卡片（三档：关 / 需确认 / 直接）；2.5 起「删除整轮」也按同样方式开放给模型，两个开关互相独立。
 
-当前版本 `2.4.1`，Host 构建号 `b26-facts-short`。
+当前版本 `2.5.0`，Host 构建号 `b27-delete-tool`。
 
 ---
 
@@ -37,8 +37,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b26-facts-short`
-2. 面板头部徽章 → `全量 · b26-facts-short`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b27-delete-tool`
+2. 面板头部徽章 → `全量 · b27-delete-tool`
 
 ---
 
@@ -74,23 +74,30 @@
 
 > 注：修剪**不保留** `reasoning` 块，且预览与折叠都只取 `text` 块——reasoning 既不该进 user 消息，也不该出现在「回复」预览里。
 
-### 让模型自己修剪（2.3 起，2.4 起带确认卡片）
+### 让模型自己修剪 / 删除（2.3 起，2.5 起两个独立三档开关）
 
-面板头部「刷新」左边是一个三档开关：**模型修剪 · 关 / 需确认 / 直接**。
+面板头部有两个互不影响的开关：**模型修剪 · 关 / 需确认 / 直接** 和 **模型删除 · 关 / 需确认 / 直接**。它们对应两个独立的工具 `trim_context` 与 `delete_turn`：关掉一个不会影响另一个，模型也绝不会看到自己无权调用的能力。
 
 | 档位 | 行为 |
 | --- | --- |
-| **关**（默认） | 工具从模型的 schema 里消失——不花 token，也根本调不到 |
-| **需确认** | 模型只能**提议**：写入前在输入区弹出确认卡片，写明要剪哪几轮、理由、代价；用户同意才写 |
-| **直接** | 模型不再询问就写。**不可撤销**，需要显式选到这一档 |
+| **关**（默认） | 这个工具从模型的 schema 里消失——不花 token，也根本调不到 |
+| **需确认** | 模型只能**提议**：写入前在输入区弹出确认卡片，写明要动哪几轮、理由、代价；用户同意才写 |
+| **直接** | 模型不再询问就写。**不可撤销**，需要显式选到这一档；删除的直接档是红色，不是绿色 |
 
 | | 行为 |
 | --- | --- |
 | 粒度 | **按会话**。A 会话的档位不影响 B 会话；**fork 从关开始**（不继承父会话的授权） |
 | 生效时机 | 改档后**下一次模型请求**起可见 |
 | 持久化 | 状态来自本会话自己的 `command/run` 记录，重启、重新打开会话都还在 |
-| 最近 N 轮 | **插件保护最近 2 轮**：即使「直接」档，模型也剪不到它正在用的尾部（面板仍可手动剪） |
-| 归属 | 模型触发的修剪在 `summary.trimmer.by = "model"`，文案写「已由模型折叠」，不会被记成用户操作 |
+| 最近 N 轮 | **插件保护最近 2 轮**：即使「直接」档，模型也碰不到它正在用的尾部（面板仍可手动操作） |
+| 归属 | 模型触发的写入在 `summary.trimmer.by = "model"`，文案写「已由模型折叠 / 已由模型移除」，不会被记成用户操作 |
+
+| 工具 | 动作 | 拿走了什么 |
+| --- | --- | --- |
+| `trim_context` | `list` / `trim` | 只拿走中间的工具过程；**提问与最终回答保留** |
+| `delete_turn` | `list` / `delete` | **整轮问答一起拿走**（含你的提问），只留一行占位说明 |
+
+「删除」比「修剪」更狠，所以卡片措辞、开关配色、说明文字都分开写；两者的执行路径（确认卡片、保留窗口、按当前表面重新规划）完全一致。
 
 #### 确认卡片长什么样
 
@@ -109,11 +116,26 @@
 [ 确认修剪 ]  [ 取消 ]   [ 输入框：写下你的意见 ]
 ```
 
-三种结局：
+删除卡片同一形状，但把「提问与回答一起消失」写在最显眼的位置：
+
+```
+确认删除
+按建议删除第 6 轮的问答？
+理由：这轮只是为了核对版本号
+建议删除：
+- 第 6 轮 · 2 个节点 · 约 700 token
+  问：现在呢？
+  答：看得到，而且刚才已经用了一次…
+确认后：这一轮的提问与回答一起从模型上下文中移除，只留一行占位说明。
+此操作不可撤销（日志仍在，但表面不会再展开）。
+[ 确认删除 ]  [ 取消 ]   [ 输入框：写下你的意见 ]
+```
+
+三种结局（两种卡片一致）：
 
 | 用户动作 | 结果 |
 | --- | --- |
-| 点「确认修剪」 | 写入；逐轮报告成功/失败 |
+| 点「确认修剪 / 确认删除」 | 写入；逐轮报告成功/失败 |
 | 点「取消」 | 不写任何东西 |
 | **跳过 / 空答案** | 按**取消**处理（安全默认，绝不会当成同意） |
 | 在输入框写意见 | **不写**；把意见原样交回模型重新规划（模型被告知不要重复提议同一组） |
@@ -133,9 +155,10 @@
 
 - `profile` 区分探索型与落地型；`wrote` 是「结论已经外部化」的最强信号（只对 `write`/`edit` 这类工具生效，最多 6 条、只留末两段路径，`bash` 是已知盲区）；
 - `chars` 是低成本体量代理；**精确 token 只在提议/`dryRun` 时计算**，避免每次 `list` 都给几十轮定价；
-- `trim` 支持 `turns: [1,2]` 一次确认、逐条执行；`dryRun: true` 只返回计划不弹窗。
+- `trim` / `delete` 都支持 `turns: [1,2]` 一次确认、逐条执行；`dryRun: true` 只返回计划不弹窗。
+- 两个工具各自 `list` 自己那份：`trim_context` 返回 `trimmable`，`delete_turn` 返回 `deletable`，互不依赖对方的开关。
 
-为什么留给人：`delete_turn` / `strip_injected` 仍是**面板专属**——一个删掉整轮、一个可永久移除持久注入，都需要面板那句确认。开关本身是一条命令，模型无法调用命令，所以它不能给自己授权。
+`strip_injected` 仍是**面板专属**：清掉持久注入可能永久移除本会话的说明，那是对「环境」的决定，不是对「上下文体积」的决定。开关本身是命令，模型无法调用命令，所以它不能给自己授权。
 
 ### 命令行等价形式
 
@@ -146,8 +169,10 @@
 /trim_context {"action":"delete_turn","turn":2}
 /trim_context {"action":"strip_injected","turn":2}                      ← 只清瞬时注入
 /trim_context {"action":"strip_injected","turn":2,"includeDurable":true} ← 清持久注入
-/trim_context {"action":"set_tool","mode":"ask"}                         ← 面板开关：off / ask / direct
-/trim_context {"action":"set_tool","enabled":true}                      ← 旧写法，等同 mode:"ask"
+/trim_context {"action":"set_tool","tool":"trim","mode":"ask"}          ← 模型修剪开关
+/trim_context {"action":"set_tool","tool":"delete","mode":"ask"}        ← 模型删除开关
+/trim_context {"action":"set_tool","mode":"ask"}                        ← 省略 tool 即修剪（旧写法）
+/trim_context {"action":"set_tool","enabled":true}                      ← 更旧的写法，等同修剪 mode:"ask"
 /trim_context {"action":"repair"}                                       ← 闭合本插件遗留的未闭合事务
 /trim_context {"action":"build"}
 ```
@@ -228,13 +253,16 @@ compaction/end      { compactionId, turn }
 
 | 现象 | 处理 |
 | --- | --- |
-| 头部显示 `本地` / `窗口内` 而不是 `全量 · b26-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
+| 头部显示 `本地` / `窗口内` 而不是 `全量 · b27-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
 | 警告「命令已发送，但…上下文表面没有变化」 | 看它下面有没有「Host 拒绝了本次操作：…」，那才是真实原因 |
 | 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b26-facts-short` | 对应的半部分还是旧代码：重装并重启 |
-| 开关一直显示「关」 | 开关状态读的是 Host 的 `list_json`；先确认头部是 `全量 · b26-…`，再点「刷新」 |
+| 头部的 build 号不是 `b27-delete-tool` | 对应的半部分还是旧代码：重装并重启 |
+| 只有「模型修剪」按钮、没有「模型删除」按钮 | 客户端是新的但 Host 是旧的（`list_json` 里没有 `deleteTool`）：重启 DSH |
+| 模型删除按钮一直显示「关」 | 删除开关和修剪开关是**两个**开关；确认你点的是右边的那个 |
+| 模型说没有 `delete_turn` 工具 | 删除开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
+| 开关一直显示「关」 | 开关状态读的是 Host 的 `list_json`；先确认头部是 `全量 · b27-…`，再点「刷新」 |
 | 模型说没有 `trim_context` 工具 | 开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
 | 模型提议修剪但没弹卡片 | 没有客户端接收提问（会明确报错），或在子代理里调用 |
 | 卡片一直挡着输入区 | 10 分钟会自动放弃；也可以点「取消」 |
@@ -262,9 +290,9 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 两套测试各有分工，不要用一个代替另一个：
 
-- **`test-synthetic.mjs`（60 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性、模型工具的三档位与确认分支）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
+- **`test-synthetic.mjs`（73 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性、两个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
   **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
-- **`test-real.mjs`（9 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中两例专属于「模型自己修剪」：**在模型的一步中间写检查点**（`tool/call` 与 `tool/result` 之间），以及**工具定义能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
+- **`test-real.mjs`（10 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中三例专属于模型工具：**在模型的一步中间写检查点**（修剪与删除各一例），以及**两个工具定义都能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
 
 首选的 `DSH_MODULES` 来源就是**安装目录里的那一份**——Desktop 的包在 `app.asar` 内，普通 `node` 读不了，用运行时的 Electron 跑：
 
@@ -289,7 +317,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 
 | 半部分 | 依赖 | 注册 |
 | --- | --- | --- |
-| Host | `commands`、`sessions`（`tools` 可选：不在时只注册命令；`userQuestions` 可选：不在时「需确认」档会拒绝写入；`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}`；`ctx.inject(['tools'], …)` 里 `tools.register(tool, { when })` |
+| Host | `commands`、`sessions`（`tools` 可选：不在时只注册命令；`userQuestions` 可选：不在时「需确认」档会拒绝写入；`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}`；`ctx.inject(['tools'], …)` 里 `tools.register(tool, { when })` **两次**（`trim_context` / `delete_turn`），各自一个 `when` |
 | Web | `slots`、`remote` | `sidebar.right.pane.tab` / `.title`、`conversation.input.right`、`conversation.composer.dock`、`conversation.chat.commandview`，以及 `ctx.inject(['sidebarRight','sidebarRightTabs'])` |
 
 改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是四条事件的一次批写**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。
@@ -304,10 +332,11 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - 折叠后不会立刻重算上下文占用，需等下一次发送。
 - **面板数据通道**：每次刷新仍会通过 `command/done` 的文本携带一次结构化行数据（不含对话正文；1000 轮约 200KB），因而会写进会话日志。彻底的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
 - 面板里的问答预览来自**已加载的窗口**；窗口之外的轮次只显示结构性信息（轮次号、工具调用数、注入条数）。这是为了避免把对话正文复制进命令日志。
-- **模型可修剪**打开后，每次请求多约 400 token 的工具 schema（2.4 起参数更多）；关掉即消失。
+- **模型可修剪 / 可删除**各自打开后，每次请求多约 400 token 的工具 schema；关掉即消失（两个都关则零）。
 - 确认卡片是 DSH 的问题卡，不是浮层模态框；等待期间该工具调用处于「未返回」状态（实测：此时杀掉进程，会话仍能正常恢复）。
 - 子代理里无法弹确认卡片（平台限制），只能改用「直接」档或用面板。
-- 模型只能修剪**已结束**的轮次；它看不到问答正文之外的任何内容，也看不到轮次目录以外的历史。
+- 模型只能操作**已结束**的轮次；它看不到问答正文之外的任何内容，也看不到轮次目录以外的历史。
+- 模型删除拿走的是**整轮问答**（含用户的提问），只留一行占位；这是两个工具里更不可逆的那个，所以直接档配色是红的，确认卡片的措辞也单独写。
 - 确认卡片的**超时分支没有单元测试**（需要假计时器），只做过人工验证。
 - 文件体量：`index.js` ~1640 行、`client.js` ~1830 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。
