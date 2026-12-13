@@ -430,18 +430,48 @@ function bench(opts = {}) {
   let handler = null;
   /** Every tool registration `apply` made, so tests can drive it directly. */
   const registered = [];
+  /**
+   * The harness registry takes ONE argument (`register(tool)`); a second one is
+   * silently ignored. Asserting the arity here is what makes this fake catch a
+   * resurrected `{ when }` — the 0.3 removal went unnoticed precisely because
+   * the old fake stored the options object instead of rejecting it.
+   */
+  const register = function registerTool(def) {
+    assert.equal(arguments.length, 1, 'register(tool) receives exactly one argument');
+    registered.push({ def });
+    return () => {};
+  };
+  /** Every deny mask this agent currently carries, in application order. */
+  const masks = [];
+  const lifted = [];
+  const agent = {
+    session,
+    ctx: {
+      tools: {
+        restrict: (filter) => {
+          masks.push(filter);
+          return () => {
+            const index = masks.indexOf(filter);
+            if (index !== -1) masks.splice(index, 1);
+            lifted.push(filter);
+          };
+        },
+      },
+    },
+  };
+  /** Handlers `apply` registered on the plugin context: name -> { fn, options }. */
+  const handlers = new Map();
   const ctx = {
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
+    on: (name, fn, options) => {
+      handlers.set(name, { fn, options });
+      return () => { handlers.delete(name); };
+    },
     inject: (deps, cb) => {
       if (!Array.isArray(deps) || !deps.includes('tools')) return;
       cb({
-        tools: {
-          register: (def, options) => {
-            registered.push({ def, options });
-            return () => {};
-          },
-        },
+        tools: { register },
         effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
       });
     },
@@ -449,6 +479,7 @@ function bench(opts = {}) {
     get: (name) => {
       if (name === 'tokenMeter') return opts.meter;
       if (name === 'userQuestions') return opts.questions;
+      if (name === 'agents') return { list: () => [agent] };
       return undefined;
     },
   };
@@ -467,21 +498,33 @@ function bench(opts = {}) {
   };
   /**
    * Send one slash command the way the real command service does: `command/run`
-   * first (that row is what `toolEnabled` reads), then the handler.
+   * first (that row is what `toolMode` reads), then the switch listener the real
+   * service would emit, then the handler.
    *
    * `run` stays the raw handler call so the existing benches keep counting only
    * the events a handler writes.
    */
   const command = (payload) => {
-    session.append('command/run', {
+    const ev = session.append('command/run', {
       commandId: `cmd-${session.seq}`,
       name: 'trim_context',
       args: JSON.stringify(payload),
       source: { kind: 'user' },
     });
+    const entry = handlers.get('session/event');
+    if (entry) entry.fn(session, ev);
     return run(payload);
   };
-  return { session, run, command, dump, row, act, registered, tool: registered[0], deleteTool: registered[1] };
+  /** Deliver one lifecycle event the way the harness would. */
+  const emit = (name, payload) => {
+    const entry = handlers.get(name);
+    if (entry) entry.fn(payload);
+  };
+  return {
+    session, run, command, dump, row, act, registered, agent, masks, lifted, handlers, emit,
+    tool: registered.find((entry) => entry.def.name === 'trim_context'),
+    deleteTool: registered.find((entry) => entry.def.name === 'delete_turn'),
+  };
 }
 
 const results = [];
@@ -1786,23 +1829,108 @@ function longBench(opts = {}) {
   return b;
 }
 
-await test('the model tool is registered but hidden until the switch is on', () => {
-  const b = bench();
-  assert.ok(b.tool, 'apply must register the tool through ctx.inject');
-  assert.equal(b.tool.def.name, 'trim_context');
-  // Registry-ready shape: raw JSON Schema at the root, not the defineTool DSL.
-  assert.equal(b.tool.def.parameters.type, 'object');
-  assert.deepEqual(b.tool.def.parameters.required, ['action']);
-  assert.deepEqual(b.tool.def.parameters.properties.action.enum, ['list', 'trim']);
-  const when = () => b.tool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
+/** Apply the plugin against one session and return the deny masks it leaves on that agent. */
+function masksFor(session) {
+  const masks = [];
+  const agent = {
+    session,
+    ctx: {
+      tools: {
+        restrict: (filter) => {
+          masks.push(filter);
+          return () => {
+            const index = masks.indexOf(filter);
+            if (index !== -1) masks.splice(index, 1);
+          };
+        },
+      },
+    },
+  };
+  mod.apply({
+    commands: { register: () => () => {} },
+    sessions: { get: () => session },
+    on: () => () => {},
+    inject: (deps, cb) => {
+      if (!deps.includes('tools')) return;
+      cb({ tools: { register: () => () => {} }, effect: (fn) => fn() });
+    },
+    effect: () => () => {},
+    get: (name) => (name === 'agents' ? { list: () => [agent] } : undefined),
+  });
+  return masks;
+}
 
-  assert.equal(when(), false, 'a session starts with the tool OFF');
-  b.command({ action: 'set_tool', mode: 'ask' });
-  assert.equal(when(), true);
-  b.command({ action: 'set_tool', mode: 'direct' });
-  assert.equal(when(), true);
-  b.command({ action: 'set_tool', mode: 'off' });
-  assert.equal(when(), false, 'the LAST set_tool wins');
+await test('the model tools are registered the 0.3 way, and hidden by a per-agent mask', () => {
+  const b = bench();
+  // `register(tool)` takes ONE argument in 0.3; a second one is silently ignored,
+  // so a `when` in it would be dead code that looks alive.
+  assert.equal(b.registered.length, 2);
+  for (const entry of b.registered) {
+    assert.deepEqual(Object.keys(entry), ['def'], 'register must receive only the definition');
+    assert.equal(typeof entry.def.execute, 'function');
+  }
+  assert.deepEqual(b.registered.map((entry) => entry.def.name).sort(), ['delete_turn', 'trim_context']);
+
+  // Registry-ready shape: raw JSON Schema at the root, not the defineTool DSL.
+  const trim = b.tool.def;
+  assert.equal(trim.parameters.type, 'object');
+  assert.deepEqual(trim.parameters.required, ['action']);
+  assert.deepEqual(trim.parameters.properties.action.enum, ['list', 'trim']);
+
+  // Off is expressed as a deny mask on the agent's scope, which is what removes
+  // the tool from that agent's step schema.
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn'] }]);
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn'] }], 'enabling trim must not uncover delete');
+
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  assert.deepEqual(b.masks, [], 'both switches on leaves no deny mask');
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
+  assert.deepEqual(b.masks, [{ deny: ['trim_context'] }], 'the delete grant must survive a trim change');
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  assert.deepEqual(b.masks, [], 'the last set_tool wins');
+});
+
+await test('the mask wiring listens globally and covers the agent lifecycle', () => {
+  const b = bench();
+  // The policy assertions elsewhere drive `masks`; this one guards the WIRING:
+  // a typo in an event name, or a non-global listener, would leave every other
+  // test green while the mask never reached a real agent.
+  assert.deepEqual([...b.handlers.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event']);
+  for (const [name, entry] of b.handlers) {
+    assert.deepEqual(entry.options, { global: true }, `${name} must be a global listener`);
+  }
+
+  const seen = [];
+  const active = [];
+  const lifted = [];
+  const fresh = {
+    session: b.session,
+    ctx: {
+      tools: {
+        restrict: (filter) => {
+          seen.push(filter);
+          active.push(filter);
+          return () => {
+            const index = active.indexOf(filter);
+            if (index !== -1) active.splice(index, 1);
+            lifted.push(filter);
+          };
+        },
+      },
+    },
+  };
+  b.emit('agent/created', { agent: fresh });
+  assert.deepEqual(active, [{ deny: ['trim_context', 'delete_turn'] }], 'a new agent is masked on creation');
+
+  b.emit('agent/created', { agent: fresh });
+  assert.equal(active.length, 1, 'a repeated creation replaces the mask instead of stacking it');
+
+  b.emit('agent/disposed', { agent: fresh });
+  assert.equal(active.length, 0, 'disposal lifts the mask');
 });
 
 await test('a legacy {enabled:true} grant becomes "ask", never "direct"', () => {
@@ -1830,7 +1958,8 @@ await test('the panel switch reads the same answer the tool follows', () => {
 await test('a fork does not inherit the switch from the session it copied', () => {
   // The switch lives in the session's OWN log. A fork copies the parent prefix,
   // so reading `snapshotEvents` would carry "the model may rewrite my context"
-  // into a conversation whose user never granted it.
+  // into a conversation whose user never granted it. The mask must follow the
+  // same rule as the tool's execute path — one source of truth.
   const parentEvents = buildConversation();
   const flipped = parentEvents.concat([{
     type: 'command/run',
@@ -1838,7 +1967,7 @@ await test('a fork does not inherit the switch from the session it copied', () =
     data: {
       commandId: 'cmd-parent',
       name: 'trim_context',
-      args: JSON.stringify({ action: 'set_tool', mode: 'direct' }),
+      args: JSON.stringify({ action: 'set_tool', tool: 'trim', mode: 'direct' }),
       source: { kind: 'user' },
     },
   }]);
@@ -1848,27 +1977,10 @@ await test('a fork does not inherit the switch from the session it copied', () =
     flipped.length + 1,
   );
 
-  const cases = [parent, forked];
-  const values = cases.map((session) => {
-    const tools = [];
-    mod.apply({
-      commands: { register: () => () => {} },
-      sessions: { get: () => session },
-      inject: (deps, cb) => {
-        if (!deps.includes('tools')) return;
-        cb({ tools: { register: (def, options) => { tools.push({ def, options }); return () => {}; } }, effect: (fn) => fn() });
-      },
-      effect: () => () => {},
-    });
-    const trimTool = tools.find((t) => t.def.name === 'trim_context');
-    const deleteTool = tools.find((t) => t.def.name === 'delete_turn');
-    return [
-      trimTool.options.when({ agent: { session } }),
-      deleteTool.options.when({ agent: { session } }),
-    ];
-  });
-  // Both switches were granted in the parent's log; the fork inherits neither.
-  assert.deepEqual(values, [[true, false], [false, false]]);
+  // The parent granted trim only: delete stays denied there.
+  assert.deepEqual(masksFor(parent), [{ deny: ['delete_turn'] }]);
+  // The fork granted nothing: both tools stay denied.
+  assert.deepEqual(masksFor(forked), [{ deny: ['trim_context', 'delete_turn'] }]);
 });
 
 await test('the tool refuses to run once the switch is off', async () => {
@@ -2116,19 +2228,17 @@ await test('the delete tool is a separate tool, hidden until its OWN switch is o
   assert.equal(b.tool.def.name, 'trim_context');
   assert.equal(b.deleteTool.def.name, 'delete_turn');
   assert.deepEqual(b.deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
-  const trimWhen = () => b.tool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
-  const deleteWhen = () => b.deleteTool.options.when({ agent: { session: b.session }, modelSelection: {}, signal: {} });
 
-  assert.deepEqual([trimWhen(), deleteWhen()], [false, false], 'both start off');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn'] }], 'both start off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
-  assert.deepEqual([trimWhen(), deleteWhen()], [true, false], 'the trim switch must not enable delete');
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn'] }], 'the trim switch must not enable delete');
 
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual([trimWhen(), deleteWhen()], [true, true]);
+  assert.deepEqual(b.masks, [], 'both on');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
-  assert.deepEqual([trimWhen(), deleteWhen()], [false, true], 'the delete switch must not depend on trim');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context'] }], 'the delete switch must not depend on trim');
 });
 
 await test('a legacy {enabled:true} grants trim only, never delete', async () => {
@@ -2141,8 +2251,9 @@ await test('a legacy {enabled:true} grants trim only, never delete', async () =>
 });
 
 await test('the delete tool refuses to run once its switch is off', async () => {
-  // `when` gates admission per step, but a batch already admitted when the user
-  // flipped the switch still reaches `execute`. That call must refuse too.
+  // The mask keeps the tool out of the next step's schema, but a call accepted
+  // before the user flipped the switch still reaches `execute`. Both layers must
+  // agree, or the panel's "关" would be a lie for one step.
   const b = bench();
   assert.ok(await failure(callDeleteTool(b, { action: 'list' })), 'off must refuse');
   b.command({ action: 'set_tool', tool: 'delete', mode: 'ask' });
@@ -2152,6 +2263,7 @@ await test('the delete tool refuses to run once its switch is off', async () => 
   // A trim grant must not open the delete tool's execute path either.
   const other = bench();
   other.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  assert.deepEqual(other.masks, [{ deny: ['delete_turn'] }], 'the mask still hides delete');
   const error = await failure(callDeleteTool(other, { action: 'list' }));
   assert.ok(error);
   assert.match(error.message, /已关闭/);

@@ -35,7 +35,18 @@ function findModules() {
   for (const root of candidates()) {
     const session = path.join(root, '@deepseek-ai', 'dsh-session', 'lib', 'index.js');
     const format = path.join(root, '@deepseek-ai', 'dsh-session-format-v3-to-v4', 'lib', 'index.js');
-    if (fs.existsSync(session) && fs.existsSync(format)) return { root, session, format };
+    if (!fs.existsSync(session) || !fs.existsSync(format)) continue;
+    // 0.3 moved `Session` out of `dsh-session` into the store; the store's
+    // `Session.fromData` needs an in-memory data object from `dsh-session-data`.
+    const store = path.join(root, '@deepseek-ai', 'dsh-session-store', 'lib', 'index.js');
+    const data = path.join(root, '@deepseek-ai', 'dsh-session-data', 'lib', 'index.js');
+    return {
+      root,
+      session,
+      format,
+      store: fs.existsSync(store) ? store : null,
+      data: fs.existsSync(data) ? data : null,
+    };
   }
   return null;
 }
@@ -50,7 +61,14 @@ if (!found) {
 
 const dsh = await import(pathToFileURL(found.session).href);
 const format = await import(pathToFileURL(found.format).href);
-const { Session } = dsh;
+const store = found.store === null ? null : await import(pathToFileURL(found.store).href);
+const sessionData = found.data === null ? null : await import(pathToFileURL(found.data).href);
+const Session = (store && store.Session) || dsh.Session;
+if (typeof Session !== 'function') {
+  console.log('SKIP  real-harness regression: no Session export in this install.');
+  process.exit(0);
+}
+console.log(`driver: ${typeof Session.create === 'function' ? '0.2 Session.create' : '0.3 Session.fromData'}`);
 const { releasedV4SessionFormatCodec, restoreReleasedV4Artifact } = format;
 
 // The real registry validates what a definition declares. Imported directly by
@@ -79,8 +97,38 @@ let n = 0;
 const userId = () => `u${(n += 1)}`;
 const asstId = () => `a${(n += 1)}`;
 
+/**
+ * A detached session for a chosen install.
+ *
+ * 0.2 built one with `Session.create(id, events)`. 0.3 removed that static and
+ * split the parts: the store owns `Session.fromData`, and `dsh-session-data`
+ * owns the writable in-memory data it replays.
+ */
+function makeSession(id, events = []) {
+  if (typeof Session.create === 'function') return Session.create(id, events);
+  if (sessionData === null) {
+    throw new Error('0.3 install without @deepseek-ai/dsh-session-data: cannot build a session');
+  }
+  const data = new sessionData.ArraySessionData(
+    { header: { ...HEADER, id }, events: [...events], inheritedEventCount: 0 },
+    // `Session.requestHeader()` reads a projection state off the data service and
+    // throws without one; `headerRoute` would then swallow it and write
+    // provider/model "unknown". This stub keeps the ROUTED path under test.
+    {
+      getState: (...args) => {
+        const key = args[args.length - 1];
+        return key === 'requestHeader'
+          ? { value: { config: { provider: 'deepseek', model: 'deepseek-v3' } }, meta: {} }
+          : undefined;
+      },
+      getStates: () => new Map(),
+    },
+  );
+  return Session.fromData(data, { mode: 'create' });
+}
+
 function buildSession() {
-  const session = Session.create('real-test', []);
+  const session = makeSession('real-test');
   session.append('turn/start', { turn: 1 });
   session.append('step/start', { turn: 1, step: 1 });
   session.append('system/message', {
@@ -167,6 +215,7 @@ function harness(session) {
   return {
     invoke,
     command,
+    registered,
     tool: registered.find((t) => t.def.name === 'trim_context'),
     deleteTool: registered.find((t) => t.def.name === 'delete_turn'),
   };
@@ -207,8 +256,8 @@ await test('trim writes a transaction the real restore accepts', () => {
   assert.equal(summary.data.trimmer.label, target.label);
   assert.equal(summary.data.shadowedSeqs.length > 0, true);
   assert.equal(Number.isSafeInteger(summary.data.shadowedTokenCount), true);
-  assert.equal(summary.data.provider, 'unknown');
-  assert.equal(summary.data.model, 'unknown');
+  assert.equal(summary.data.provider, 'deepseek');
+  assert.equal(summary.data.model, 'deepseek-v3');
 });
 
 await test('delete writes a transaction the real restore accepts', () => {
@@ -333,7 +382,7 @@ await test('a model trim written inside an open step still restores', async () =
   // BETWEEN a tool/call and its tool/result, while a step is open. The bracket
   // owner is that open turn.
   const session = buildSession();
-  const { command, tool } = harness(session);
+  const { command, tool, registered } = harness(session);
   assert.ok(tool, 'the plugin must register the model-facing tool');
 
   session.append('turn/start', { turn: 3 });
@@ -348,10 +397,12 @@ await test('a model trim written inside an open step still restores', async () =
   }, { surfaceOp: 'append' });
   session.append('tool/call', { turn: 3, step: 1, callId: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' });
 
-  assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), false,
-    'the tool starts hidden');
+  // 0.3 has no registration-time predicate: visibility is a per-agent deny mask
+  // (`agent.ctx.tools.restrict`) applied by `apply`. This file owns the write
+  // path, so it only checks that both tools reached the real registry.
+  assert.equal(registered.length, 2, 'both tools must reach the real registry');
+  assert.deepEqual(registered.map((entry) => entry.def.name).sort(), ['delete_turn', 'trim_context']);
   command({ action: 'set_tool', mode: 'direct' });
-  assert.equal(tool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), true);
 
   const before = [...session.surface.nodes];
   const result = await tool.def.execute({ action: 'trim', turn: 1 }, {
@@ -394,7 +445,7 @@ await test('a model delete written inside an open step still restores', async ()
   // (question included), so the surface loses a `user/message` node while a
   // step is open. The restore path must still accept the bracket.
   const session = buildSession();
-  const { command, deleteTool } = harness(session);
+  const { command, deleteTool, registered } = harness(session);
   assert.ok(deleteTool, 'the plugin must register the delete tool');
 
   session.append('turn/start', { turn: 3 });
@@ -409,9 +460,8 @@ await test('a model delete written inside an open step still restores', async ()
   }, { surfaceOp: 'append' });
   session.append('tool/call', { turn: 3, step: 1, callId: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' });
 
-  assert.equal(deleteTool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), false);
+  assert.equal(registered.length, 2, 'both tools must reach the real registry');
   command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.equal(deleteTool.options.when({ agent: { session }, modelSelection: {}, signal: AbortSignal.abort() }), true);
 
   const before = [...session.surface.nodes];
   const result = await deleteTool.def.execute({ action: 'delete', turn: 1 }, {

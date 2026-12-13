@@ -1,9 +1,12 @@
 {
   "name": "@local/dsh-context-trimmer",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Context Trimmer for DSH: View and manually trim intermediate tool calls and turns from conversation context.",
   "private": true,
   "type": "module",
+  "engines": {
+    "dsh": ">=0.3.0-rc.1"
+  },
   "scripts": {
     "test": "node test-synthetic.mjs && node test-real.mjs"
   },

@@ -70,7 +70,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b27-delete-tool';
+const HOST_BUILD = 'b28-dsh-030';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -115,9 +115,9 @@ const DELETE_TOOL = 'delete_turn';
  * The two model-facing capabilities.
  *
  * They are separate TOOLS, not two actions of one tool, because each switch
- * must hide only its own capability. `when` can only hide a whole definition,
- * so a shared tool would confront the model with a `delete` action it is not
- * allowed to call whenever only trimming is enabled — a token cost plus a trap.
+ * must hide only its own capability: a per-agent deny mask names exact tools,
+ * so a shared tool would force "hide trim" to hide delete as well — and a
+ * visible-but-refused action is a token cost plus a trap.
  *
  * One table keeps the five places that must agree (list, plan, cost, card,
  * write) from drifting apart.
@@ -1875,16 +1875,21 @@ export function apply(ctx) {
   });
 
   // Optional child: a composition without the tool registry keeps the command
-  // half. `when` is what makes a switch real — a disabled tool is absent from
-  // the step's schema, so it costs no tokens and cannot be called at all.
+  // half. A switch is made real by an agent-scoped RESTRICTION, not by a
+  // registration-time predicate: DSH 0.3 removed the `when` option, and
+  // `tools.register(tool)` registers for every agent. `agent.ctx.tools.restrict
+  // ({ deny })` removes an inherited tool from exactly that agent's view, which
+  // is the same property `when` used to give us — absent from the step's schema,
+  // so it costs no tokens and cannot be called.
   ctx.inject(['tools'], (child) => {
     child.effect(() => {
-      const disposers = [];
+      const registered = new Map(); // tool name -> disposer
+      const masks = new Map(); // agent -> disposer of that agent's deny mask
+
       for (const kind of Object.keys(CAPABILITY)) {
+        const cap = CAPABILITY[kind];
         try {
-          disposers.push(child.tools.register(modelTool(ctx, kind), {
-            when: ({ agent }) => toolMode(agent && agent.session, kind) !== MODE_OFF,
-          }));
+          registered.set(cap.tool, child.tools.register(modelTool(ctx, kind)));
         } catch (err) {
           // A name collision with a future harness tool must not take the command
           // half down with it: the panel is still the primary interface. One tool
@@ -1894,8 +1899,106 @@ export function apply(ctx) {
           }
         }
       }
+
+      /** Agents the harness currently knows about, if the service is composed. */
+      const currentAgents = () => {
+        const service = typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
+        return service && typeof service.list === 'function' ? service.list() : [];
+      };
+
+      /**
+       * Recompute one agent's deny mask from that session's switches.
+       *
+       * The previous mask is lifted first: restrictions intersect, so stacking a
+       * second `deny` for the same tool would be permanent — turning a switch
+       * back on must remove its own restriction, not add a wider one.
+       */
+      const applyMask = (agent) => {
+        const previous = masks.get(agent);
+        if (previous !== undefined) {
+          masks.delete(agent);
+          try {
+            previous();
+          } catch {
+            /* ignore */
+          }
+        }
+        const denied = Object.keys(CAPABILITY)
+          .filter((kind) => registered.has(CAPABILITY[kind].tool))
+          .filter((kind) => toolMode(agent && agent.session, kind) === MODE_OFF)
+          .map((kind) => CAPABILITY[kind].tool);
+        if (denied.length === 0) return;
+        try {
+          // Denying an inherited name is legal even before any step captures it;
+          // `restrict` throws on UNKNOWN names, which is why `registered` gates it.
+          masks.set(agent, agent.ctx.tools.restrict({ deny: denied }));
+        } catch (err) {
+          if (typeof console !== 'undefined') {
+            console.error('[context-trimmer] tool mask failed:', err);
+          }
+        }
+      };
+
+      const refreshAll = () => {
+        for (const agent of currentAgents()) applyMask(agent);
+      };
+
+      // A host context always has `on`; the offline benches do not, and a missing
+      // event bus must cost the switch only — not the whole tool registration.
+      const on = typeof ctx.on === 'function'
+        ? (name, fn, options) => ctx.on(name, fn, options)
+        : () => () => {};
+
+      const offCreated = on('agent/created', ({ agent }) => {
+        applyMask(agent);
+      }, { global: true });
+      const offDisposed = on('agent/disposed', ({ agent }) => {
+        const dispose = masks.get(agent);
+        masks.delete(agent);
+        if (dispose !== undefined) {
+          try {
+            dispose();
+          } catch {
+            /* ignore */
+          }
+        }
+      }, { global: true });
+      // The switch is a `command/run` row in that session's own log, so the mask
+      // follows the log rather than a second piece of state. Only `set_tool`
+      // refreshes: the panel's periodic `list_json` must not churn restrictions.
+      const offSwitch = on('session/event', (_session, event) => {
+        if (!event || event.type !== 'command/run') return;
+        const data = event.data || {};
+        if (data.name !== 'trim_context' || typeof data.args !== 'string') return;
+        let parsed;
+        try {
+          parsed = JSON.parse(data.args);
+        } catch {
+          return;
+        }
+        if (!parsed || parsed.action !== 'set_tool') return;
+        refreshAll();
+      }, { global: true });
+
+      refreshAll();
+
       return () => {
-        for (const dispose of disposers) {
+        for (const dispose of masks.values()) {
+          try {
+            dispose();
+          } catch {
+            /* ignore */
+          }
+        }
+        masks.clear();
+        for (const off of [offCreated, offDisposed, offSwitch]) {
+          try {
+            off();
+          } catch {
+            /* ignore */
+          }
+        }
+        for (const dispose of registered.values()) {
           try {
             dispose();
           } catch {

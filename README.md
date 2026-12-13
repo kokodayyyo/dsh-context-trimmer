@@ -8,7 +8,7 @@
 - 支持 fork / 子会话，也支持「刚被自动压缩过」的会话。
 - 2.3 起可以选择让**模型自己**做「只留问答」；2.4 起带确认卡片（三档：关 / 需确认 / 直接）；2.5 起「删除整轮」也按同样方式开放给模型，两个开关互相独立。
 
-当前版本 `2.5.0`，Host 构建号 `b27-delete-tool`。
+当前版本 `2.5.1`，Host 构建号 `b28-dsh-030`。
 
 ---
 
@@ -22,9 +22,11 @@
 
 ## 安装
 
-要求 **DSH ≥ 0.2.2**：本插件依赖 `session.append(events[])` 的原子批写，以及 `compaction/start|summary|end` + `compact-checkpoint` 这套契约。更早的 0.1.x 没有数组批写，写入会直接失败（不会写坏日志）。
+要求 **DSH ≥ 0.3.0-rc.1**（`engines.dsh` 同此写法）：本插件依赖 `session.append(events[])` 的原子批写、`compaction/start|summary|end` + `compact-checkpoint` 契约，以及 0.3 才有的**按 agent 工具限制**（`agent.ctx.tools.restrict`）。0.2 没有最后这条，开关会失效——`engines.dsh` 会把这种情况挡在启动阶段。
 
-实测版本：**0.2.2-rc.5**（`dsh` / `dsh-tools` / `dsh-session` / `dsh-session-format-v3-to-v4` 均为该版本；两套测试与 C1 探针都跑在这份安装上）。换版本后请重跑 `test-real.mjs`——它校验的是「本机这一份」而不是某个通用契约。
+实测版本：**0.3.0-rc.1**（`dsh` / `dsh-tools` / `dsh-session` / `dsh-session-store` / `dsh-session-format-v3-to-v4` 均为该版本；两套测试都跑在这份安装上）。换版本后请重跑 `test-real.mjs`——它校验的是「本机这一份」而不是某个通用契约。
+
+> `engines.dsh` 写的是 `>=0.3.0-rc.1`：semver 规则下 `>=0.3.0` **不**匹配 `0.3.0-rc.1`（rc 比正式版低），所以不能用前者。将来出现新的预发布线（例如 `0.4.0-rc.1`）时需要同步上调这个范围。
 
 | 文件 | 作用 |
 | --- | --- |
@@ -37,8 +39,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b27-delete-tool`
-2. 面板头部徽章 → `全量 · b27-delete-tool`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b28-dsh-030`
+2. 面板头部徽章 → `全量 · b28-dsh-030`
 
 ---
 
@@ -77,6 +79,10 @@
 ### 让模型自己修剪 / 删除（2.3 起，2.5 起两个独立三档开关）
 
 面板头部有两个互不影响的开关：**模型修剪 · 关 / 需确认 / 直接** 和 **模型删除 · 关 / 需确认 / 直接**。它们对应两个独立的工具 `trim_context` 与 `delete_turn`：关掉一个不会影响另一个，模型也绝不会看到自己无权调用的能力。
+
+> 实现上：0.3 的 `tools.register(tool)` 已经不再接受 `when`，所以「关」是在该 agent 的 scope 上挂一条 `agent.ctx.tools.restrict({ deny: [...] })` 掩码（`agent/created` / `agent/disposed` / `set_tool` 命令触发重算），工具随之从它的 schema 里消失；`execute` 里还保留一次模式复查，兜住「开关翻转前已发出」的调用。
+>
+> 唯一的降级路径：如果宿主里 `restrict` 本身抛错（例如未来版本改了签名），掩码挂不上，工具会留在该 agent 的 schema 里——`execute` 仍会拒绝，但 token 照花，且只会在 console 留一行 `tool mask failed`。面板与徽章读的是命令状态，不会因此报错。
 
 | 档位 | 行为 |
 | --- | --- |
@@ -258,7 +264,7 @@ compaction/end      { compactionId, turn }
 | 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b27-delete-tool` | 对应的半部分还是旧代码：重装并重启 |
+| 头部的 build 号不是 `b28-dsh-030` | 对应的半部分还是旧代码：重装并重启 |
 | 只有「模型修剪」按钮、没有「模型删除」按钮 | 客户端是新的但 Host 是旧的（`list_json` 里没有 `deleteTool`）：重启 DSH |
 | 模型删除按钮一直显示「关」 | 删除开关和修剪开关是**两个**开关；确认你点的是右边的那个 |
 | 模型说没有 `delete_turn` 工具 | 删除开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
@@ -292,7 +298,7 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 - **`test-synthetic.mjs`（73 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、planner 与面板一致、批写原子性、两个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
   **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
-- **`test-real.mjs`（10 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`，用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中三例专属于模型工具：**在模型的一步中间写检查点**（修剪与删除各一例），以及**两个工具定义都能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
+- **`test-real.mjs`（10 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-store`、`dsh-session-data`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`（0.2 上自动退回 `Session.create`，0.3 上用 `Session.fromData`），用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中三例专属于模型工具：**在模型的一步中间写检查点**（修剪与删除各一例），以及**两个工具定义都能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
 
 首选的 `DSH_MODULES` 来源就是**安装目录里的那一份**——Desktop 的包在 `app.asar` 内，普通 `node` 读不了，用运行时的 Electron 跑：
 
@@ -340,3 +346,4 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - 确认卡片的**超时分支没有单元测试**（需要假计时器），只做过人工验证。
 - 文件体量：`index.js` ~1640 行、`client.js` ~1830 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。
+
