@@ -49,6 +49,11 @@ window.__ModuleLoader__.load({
       return n + ' 字符';
     }
 
+    function turnRangeText(from, to) {
+      if (!Number.isSafeInteger(to) || to === from) return `第 ${from} 轮`;
+      return `第 ${from}–${to} 轮`;
+    }
+
     /**
      * The success box an action deserves, or null while the surface still shows
      * the pre-action state.
@@ -69,6 +74,17 @@ window.__ModuleLoader__.load({
           kind: 'ok',
           text: `已移除第 ${pending.label} 轮：原 ${pending.beforeTools} 次工具调用与问答不再进入请求`,
         };
+      }
+      if (pending.action === 'compress_turns') {
+        const fromLabel = pending.fromLabel !== undefined ? pending.fromLabel : pending.label;
+        const toLabel = pending.toLabel !== undefined
+          ? pending.toLabel
+          : pending.labelEnd !== undefined ? pending.labelEnd : fromLabel;
+        const landed = turns.some((x) => x && x.compressed
+          && x.label === fromLabel
+          && (x.labelEnd === undefined ? x.label : x.labelEnd) === toLabel);
+        if (!landed) return null;
+        return { kind: 'ok', text: `已把${turnRangeText(fromLabel, toLabel)}压缩为摘要` };
       }
 
       // Trim and strip keep the question, so the row is still addressed by the
@@ -130,7 +146,7 @@ window.__ModuleLoader__.load({
       const tools = t.toolCalls || 0;
       const ephemeral = t.injectedEphemeral || 0;
       const durable = t.injectedDurable || 0;
-      const live = !t.removed && !t.running;
+      const live = !t.removed && !t.compressed && !t.running;
       // The Host's verdict wins when present: it runs the same planners the
       // command handler runs, so a rendered control can never promise something
       // the Host refuses. Local inference only serves the fallback window mode.
@@ -253,6 +269,7 @@ window.__ModuleLoader__.load({
     const TRIM_MODE = 'trim';
     const REMOVE_MODE = 'remove';
     const STRIP_MODE = 'strip';
+    const COMPRESS_MODE = 'compress';
     const LEGACY_TRIM_KIND = 'context-trimmer-summary';
     const LEGACY_DELETE_KIND = 'context-trimmer-removed';
     const LEGACY_INJECT_KIND = 'context-trimmer-stripped';
@@ -269,6 +286,11 @@ window.__ModuleLoader__.load({
         off: '模型看不到 delete_turn。点击允许它提议删除整轮问答',
         ask: '模型可以提议删除整轮问答（含你的提问），写入前会弹出确认卡片。点击改为直接删除',
         direct: '模型不再询问就删除整轮问答（含你的提问），不可撤销。点击关闭',
+      },
+      compress: {
+        off: '模型看不到 compress_turns。点击允许它提议把若干轮压缩为摘要',
+        ask: '模型可以提议把若干轮压缩为一段摘要，写入前会弹出确认卡片。点击改为直接压缩',
+        direct: '模型不再询问就用摘要替换所选轮次，不可撤销。点击关闭',
       },
     };
 
@@ -355,6 +377,15 @@ window.__ModuleLoader__.load({
       return Boolean(meta) && meta.mode === REMOVE_MODE;
     }
 
+    /** A range-summary checkpoint written by the Host half. */
+    function isCompressedMarker(ev, trims) {
+      if (!ev || ev.type !== 'user/message') return false;
+      const src = (ev.data || {}).source;
+      if (!src || src.kind !== COMPACT_KIND) return false;
+      const meta = checkpointMeta(ev, trims);
+      return Boolean(meta) && meta.mode === COMPRESS_MODE;
+    }
+
     /** A message the human typed; a user/message of any other kind is not one. */
     function isRealUserEvent(ev) {
       if (!ev || ev.type !== 'user/message') return false;
@@ -411,6 +442,8 @@ window.__ModuleLoader__.load({
           userSeq: null,
           assistant: '',
           removed: false,
+          compressed: false,
+          meta: null,
           toolCalls: 0,
           injected: [],
           injectedChars: 0,
@@ -431,6 +464,7 @@ window.__ModuleLoader__.load({
         const row = blank(seq);
         row.userSeq = userSeq;
         row.removed = removed;
+        row.meta = null;
         for (const p of pending) {
           if (row.firstSeq === seq) row.firstSeq = p.seq;
           row.lastSeq = p.seq;
@@ -455,7 +489,21 @@ window.__ModuleLoader__.load({
         // question used to be, so every later label keeps its number.
         if (isRemovedMarker(ev, trims)) {
           const row = open(ev.seq, null, true);
+          row.meta = checkpointMeta(ev, trims);
           row.lastSeq = ev.seq;
+          groups.push(row);
+          current = null;
+          continue;
+        }
+
+        // A range-summary checkpoint is a row of its own, standing for every
+        // turn in the range its structured metadata records.
+        if (isCompressedMarker(ev, trims)) {
+          const row = open(ev.seq, null, false);
+          row.compressed = true;
+          row.meta = checkpointMeta(ev, trims);
+          row.lastSeq = ev.seq;
+          row.assistant = previewText((ev.data || {}).content, 160);
           groups.push(row);
           current = null;
           continue;
@@ -631,20 +679,42 @@ window.__ModuleLoader__.load({
       }
       const lastIndex = groups.length - 1;
 
+      let nextLabel = 1;
       return { turns: groups.map((g, i) => {
+        const meta = g.meta || {};
+        let label;
+        let labelEnd;
+        if (g.compressed) {
+          const from = Number.isSafeInteger(meta.label) && meta.label > 0 ? meta.label : nextLabel;
+          const to = Number.isSafeInteger(meta.labelEnd) && meta.labelEnd >= from ? meta.labelEnd : from;
+          label = from;
+          labelEnd = to;
+          nextLabel = to + 1;
+        } else if (g.removed) {
+          label = Number.isSafeInteger(meta.label) && meta.label > 0 ? meta.label : nextLabel;
+          labelEnd = label;
+          nextLabel = label + 1;
+        } else {
+          label = nextLabel;
+          labelEnd = label;
+          nextLabel += 1;
+        }
         if (g.removed) {
           return {
-            turn: i + 1,
-            label: i + 1,
+            turn: label,
+            label,
+            labelEnd,
             startSeq: g.firstSeq,
             endSeq: g.lastSeq,
             nodeCount: g.nodes,
             userSeq: null,
+            endUserSeq: null,
             toolCalls: 0,
             logToolCalls: 0,
             removedChars: 0,
             trimmed: false,
             removed: true,
+            compressed: false,
             running: false,
             injectedCount: 0,
             injectedKinds: [],
@@ -654,6 +724,40 @@ window.__ModuleLoader__.load({
             injectedStripped: false,
             user: '',
             assistant: '',
+          };
+        }
+        if (g.compressed) {
+          return {
+            turn: label,
+            label,
+            labelEnd,
+            startSeq: g.firstSeq,
+            endSeq: g.lastSeq,
+            nodeCount: g.nodes,
+            userSeq: Number.isSafeInteger(meta.userSeq) ? meta.userSeq : null,
+            endUserSeq: Number.isSafeInteger(meta.endUserSeq) ? meta.endUserSeq : null,
+            toolCalls: 0,
+            logToolCalls: 0,
+            removedChars: 0,
+            trimmed: false,
+            removed: false,
+            compressed: true,
+            running: false,
+            injectedCount: 0,
+            injectedKinds: [],
+            injectedChars: 0,
+            injectedEphemeral: 0,
+            injectedDurable: 0,
+            injectedStripped: false,
+            canTrim: false,
+            canDelete: false,
+            canStrip: false,
+            canStripDurable: false,
+            trimReason: '已压缩的摘要不能再修剪。',
+            deleteReason: '已压缩的摘要不能再删除。',
+            stripReason: '已压缩的摘要没有可清除的注入。',
+            user: '',
+            assistant: g.assistant,
           };
         }
         const range = rangeFor(g.userSeq);
@@ -667,17 +771,20 @@ window.__ModuleLoader__.load({
           && openTurn !== null
           && (g.assistantTurn === null || g.assistantTurn === openTurn);
         return {
-          turn: i + 1,
-          label: i + 1,
+          turn: label,
+          label,
+          labelEnd,
           startSeq: g.firstSeq,
           endSeq: g.lastSeq,
           nodeCount: g.nodes,
           userSeq: g.userSeq,
+          endUserSeq: null,
           toolCalls: g.toolCalls,
           logToolCalls,
           removedChars: trimmed ? turnChars : 0,
           trimmed,
           removed: false,
+          compressed: false,
           running,
           injectedCount: g.injected.length,
           injectedKinds: g.injected,
@@ -901,7 +1008,9 @@ window.__ModuleLoader__.load({
 
     function useHostTurns(params) {
       const { sessionId, enabled, refreshKey, getWindow, run } = params;
-      const [state, setState] = React.useState({ status: 'idle', turns: null, build: null, tool: null, deleteTool: null, error: '' });
+      const [state, setState] = React.useState({
+        status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null, error: '',
+      });
       const busy = React.useRef(false);
       /** Whether a forced refresh arrived while a load was in flight. */
       const queued = React.useRef(false);
@@ -928,7 +1037,9 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         // A different session invalidates whatever the previous fetch returns.
         generation.current += 1;
-        setState({ status: 'idle', turns: null, build: null, tool: null, deleteTool: null, error: '' });
+        setState({
+          status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null, error: '',
+        });
       }, [sessionId]);
 
       const load = React.useCallback(async (force) => {
@@ -950,7 +1061,15 @@ window.__ModuleLoader__.load({
           const cached = sessionKey && !force ? hostTurnCache.get(sessionKey) : undefined;
           if (cached && beforeTail !== null && cached.head === beforeTail) {
             if (live()) {
-              setState({ status: 'ready', turns: cached.turns, build: cached.build, tool: cached.tool ?? null, deleteTool: cached.deleteTool ?? null, error: '' });
+              setState({
+                status: 'ready',
+                turns: cached.turns,
+                build: cached.build,
+                tool: cached.tool ?? null,
+                deleteTool: cached.deleteTool ?? null,
+                compressTool: cached.compressTool ?? null,
+                error: '',
+              });
             }
             return;
           }
@@ -985,14 +1104,15 @@ window.__ModuleLoader__.load({
           const build = typeof dump.build === 'string' ? dump.build : null;
           const tool = dump.tool && typeof dump.tool === 'object' ? dump.tool : null;
           const deleteTool = dump.deleteTool && typeof dump.deleteTool === 'object' ? dump.deleteTool : null;
+          const compressTool = dump.compressTool && typeof dump.compressTool === 'object' ? dump.compressTool : null;
           if (sessionKey) {
             const head = windowTailSeq(getWindowRef.current ? getWindowRef.current() : null);
-            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool, deleteTool });
+            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool, deleteTool, compressTool });
             if (hostTurnCache.size > 32) {
               hostTurnCache.delete(hostTurnCache.keys().next().value);
             }
           }
-          setState({ status: 'ready', turns: dump.turns, build, tool, deleteTool, error: '' });
+          setState({ status: 'ready', turns: dump.turns, build, tool, deleteTool, compressTool, error: '' });
         } catch (err) {
           if (live()) setState((prev) => ({ ...prev, status: 'error', error: errText(err) }));
         } finally {
@@ -1213,6 +1333,10 @@ window.__ModuleLoader__.load({
       // Only failures logged after this instant belong to the user's own click;
       // older rejections stay in the log and must not resurface as "just now".
       const [commandCutoff, setCommandCutoff] = React.useState(0);
+      const [rangeMode, setRangeMode] = React.useState(false);
+      const [rangeFromLabel, setRangeFromLabel] = React.useState(null);
+      const [rangeToLabel, setRangeToLabel] = React.useState(null);
+      const [rangeSummary, setRangeSummary] = React.useState('');
 
       const built = React.useMemo(
         () => buildTurns(winState.window && winState.window.entries),
@@ -1249,6 +1373,10 @@ window.__ModuleLoader__.load({
       const deleteMode = deleteStatus && (deleteStatus.mode === 'ask' || deleteStatus.mode === 'direct')
         ? deleteStatus.mode
         : 'off';
+      const compressStatus = usingHost && host.state.compressTool ? host.state.compressTool : null;
+      const compressMode = compressStatus && (compressStatus.mode === 'ask' || compressStatus.mode === 'direct')
+        ? compressStatus.mode
+        : 'off';
       // The Host dump carries no conversation text on purpose (it is persisted as
       // `command/done.text` in the session log). Previews come from the loaded
       // window, matched by `userSeq`; a row outside the window simply has none.
@@ -1284,7 +1412,7 @@ window.__ModuleLoader__.load({
       }, [turns]);
 
       async function act(action, t) {
-        if (t.removed) return;
+        if (t.removed || t.compressed) return;
         const isDelete = action === 'delete_turn';
         const isStrip = action === 'strip_injected';
         const actions = rowActions(t);
@@ -1430,13 +1558,14 @@ window.__ModuleLoader__.load({
        * trusting the click.
        */
       async function cycleTool(kind) {
-        const isDelete = kind === 'delete';
-        const status = isDelete ? deleteStatus : toolStatus;
-        const mode = isDelete ? deleteMode : toolMode;
+        const key = kind === 'delete' || kind === 'compress' ? kind : 'trim';
+        const status = key === 'delete' ? deleteStatus : key === 'compress' ? compressStatus : toolStatus;
+        const mode = key === 'delete' ? deleteMode : key === 'compress' ? compressMode : toolMode;
         if (busy || !status) return;
         const order = ['off', 'ask', 'direct'];
         const next = order[(order.indexOf(mode) + 1) % order.length];
-        const noun = isDelete ? '删除' : '修剪';
+        const noun = key === 'delete' ? '删除' : key === 'compress' ? '压缩' : '修剪';
+        const toolName = key === 'delete' ? 'delete_turn' : key === 'compress' ? 'compress_turns' : 'trim_context';
         setFeedback(null);
         setManual(null);
         setBusy(true);
@@ -1444,7 +1573,7 @@ window.__ModuleLoader__.load({
         try {
           const line = '/trim_context ' + JSON.stringify({
             action: 'set_tool',
-            tool: isDelete ? 'delete' : 'trim',
+            tool: key,
             mode: next,
           });
           const res = await run(line);
@@ -1458,18 +1587,132 @@ window.__ModuleLoader__.load({
           setFeedback({
             kind: next === 'off' ? 'ok' : 'warn',
             text: next === 'off'
-              ? `已关闭：模型不再看到 ${isDelete ? 'delete_turn' : 'trim_context'}。`
+              ? `已关闭：模型不再看到 ${toolName}。`
               : next === 'ask'
                 ? `已开启：模型只能提议${noun}，写入前会在输入区弹出确认卡片。`
-                : isDelete
+                : key === 'delete'
                   ? '已开启「直接删除」：模型不再询问就删除整轮问答（含你的提问），且不可撤销。'
-                  : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
+                  : key === 'compress'
+                    ? '已开启「直接压缩」：模型不再询问就用摘要替换所选轮次，且不可撤销。'
+                    : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
           });
           setTick((x) => x + 1);
         } catch (err) {
           setFeedback({ kind: 'err', text: '切换失败：' + errText(err) });
         } finally {
           setBusy(false);
+        }
+      }
+
+      function openRangeMode() {
+        setRangeMode(true);
+        setRangeFromLabel(null);
+        setRangeToLabel(null);
+        setRangeSummary('');
+        setFeedback(null);
+      }
+
+      function closeRangeMode() {
+        setRangeMode(false);
+        setRangeFromLabel(null);
+        setRangeToLabel(null);
+        setRangeSummary('');
+      }
+
+      /**
+       * Send the panel's range compression.
+       *
+       * The summary is typed by the user here; a model-written summary goes
+       * through the separate `compress_turns` tool and its own confirmation card.
+       */
+      async function submitRangeCompress() {
+        const fromRow = rangeFromLabel === null ? null : turns.find((t) => t.label === rangeFromLabel);
+        const toRow = rangeToLabel === null ? null : turns.find((t) => t.label === rangeToLabel);
+        if (!fromRow || !toRow) {
+          setFeedback({ kind: 'warn', text: '请先选择压缩的起点轮次和终点轮次。' });
+          return;
+        }
+        if (fromRow.removed || fromRow.compressed || toRow.removed || toRow.compressed) {
+          setFeedback({ kind: 'warn', text: '不能选择已移除或已压缩的轮次作为端点。' });
+          return;
+        }
+        let from = fromRow;
+        let to = toRow;
+        if (from.label > to.label) [from, to] = [to, from];
+        const range = turnRangeText(from.label, to.label);
+        const summary = rangeSummary.trim();
+        if (summary === '') {
+          setFeedback({ kind: 'warn', text: '请填写要写入上下文的摘要正文。' });
+          return;
+        }
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          const yes = window.confirm(
+            `把${range}压缩为一段摘要？\n\n摘要：${summary}\n\n` +
+            '（只改变模型后续看到的内容；原始日志仍完整保留，可回看）',
+          );
+          if (!yes) return;
+        }
+        const payload = {
+          action: 'compress_turns',
+          from: from.label,
+          to: to.label,
+          summary,
+        };
+        if (typeof from.userSeq === 'number') payload.fromUserSeq = from.userSeq;
+        if (typeof to.userSeq === 'number') payload.toUserSeq = to.userSeq;
+        const line = '/trim_context ' + JSON.stringify(payload);
+        setFeedback(null);
+        setManual(null);
+        setBusy(true);
+        const actionId = actionSeq.current + 1;
+        actionSeq.current = actionId;
+        pendingRef.current = {
+          id: actionId,
+          action: 'compress_turns',
+          label: from.label,
+          labelEnd: to.label,
+          fromLabel: from.label,
+          toLabel: to.label,
+          fromUserSeq: typeof from.userSeq === 'number' ? from.userSeq : null,
+          toUserSeq: typeof to.userSeq === 'number' ? to.userSeq : null,
+        };
+        setCommandCutoff(Date.now());
+        try {
+          const res = await run(line);
+          if (res && res.matched === false) {
+            pendingRef.current = null;
+            setFeedback({
+              kind: 'err',
+              text: 'Host 没有注册 /trim_context 命令（matched: false）。插件是否已加载？',
+            });
+            return;
+          }
+          setTick((x) => x + 1);
+          closeRangeMode();
+        } catch (err) {
+          pendingRef.current = null;
+          setManual({ line, reason: '执行失败：' + errText(err) + '\n可在输入框直接发送下面这行命令：' });
+        } finally {
+          setBusy(false);
+        }
+
+        if (typeof setTimeout === 'function') {
+          setTimeout(() => {
+            const p = pendingRef.current;
+            if (!p || p.id !== actionId) return;
+            const settled = settledFeedback(p, turnsRef.current);
+            pendingRef.current = null;
+            if (settled) {
+              setFeedback(settled);
+              return;
+            }
+            setFeedback({
+              kind: 'warn',
+              text:
+                `命令已发送，但${turnRangeText(p.fromLabel, p.toLabel)}的上下文表面没有变化。` +
+                '如果下方出现了 Host 的拒绝原因，那是本次操作的失败说明。',
+            });
+          }, 1800);
         }
       }
 
@@ -1498,6 +1741,21 @@ window.__ModuleLoader__.load({
                 h('span', { style: { marginLeft: 'auto', ...S.note } }, `${t.nodeCount} 个节点`)
               ),
               h('div', { style: S.note }, '这一轮问答已从模型上下文中移除；原始日志仍完整保留。')
+            );
+          }
+
+          if (t.compressed) {
+            return h('div', {
+              key: 'turn-' + t.label + '-' + t.startSeq,
+              style: { ...S.card, ...S.cardDone },
+            },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                h('strong', null, turnRangeText(t.label, t.labelEnd)),
+                h('span', { style: S.badgeDone }, '【已压缩】'),
+                h('span', { style: { marginLeft: 'auto', ...S.note } }, `${t.nodeCount} 个节点`)
+              ),
+              t.assistant ? h('div', null, h('strong', null, '摘要：'), previewText(t.assistant, 140)) : null,
+              h('div', { style: S.note }, '这一段的问答已压缩为摘要；原文不再进入模型上下文。')
             );
           }
 
@@ -1544,6 +1802,26 @@ window.__ModuleLoader__.load({
               ? h('div', { style: S.note }, '不可清除：' + (t.stripReason || '宿主拒绝'))
               : null,
             h('div', { style: { display: 'flex', gap: '6px', justifyContent: 'flex-end', flexWrap: 'wrap' } },
+              rangeMode
+                ? h('button', {
+                  key: 'range-from',
+                  type: 'button',
+                  style: S.btn,
+                  disabled: blocked,
+                  title: t.running ? '这一轮还在进行中，结束后才能压缩' : '把这一轮设为压缩起点',
+                    onClick: () => setRangeFromLabel(t.label),
+                  }, rangeFromLabel === t.label ? '起点 ✓' : '选为起点')
+                : null,
+              rangeMode
+                ? h('button', {
+                  key: 'range-to',
+                  type: 'button',
+                  style: S.btn,
+                  disabled: blocked,
+                  title: t.running ? '这一轮还在进行中，结束后才能压缩' : '把这一轮设为压缩终点',
+                    onClick: () => setRangeToLabel(t.label),
+                  }, rangeToLabel === t.label ? '终点 ✓' : '选为终点')
+                : null,
               showsTrim
                 ? h('button', {
                     key: 'trim',
@@ -1639,6 +1917,28 @@ window.__ModuleLoader__.load({
           }, `模型删除 · ${TOOL_MODE_LABEL[deleteMode]}`),
           h('button', {
             type: 'button',
+            role: 'switch',
+            'aria-checked': compressMode === 'off' ? 'false' : 'true',
+            'aria-label': `模型压缩：${TOOL_MODE_LABEL[compressMode]}（点击切换）`,
+            style: {
+              ...(compressMode === 'direct' ? S.switchDanger : compressMode === 'ask' ? S.switchAsk : S.switchOff),
+              marginLeft: '4px',
+            },
+            disabled: busy || !compressStatus,
+            title: !compressStatus
+              ? 'Host 没有返回压缩开关状态（Host 半部分可能是旧版本）：重启 DSH 后再试'
+              : TOOL_TITLE.compress[compressMode],
+            onClick: () => cycleTool('compress'),
+          }, `模型压缩 · ${TOOL_MODE_LABEL[compressMode]}`),
+          h('button', {
+            type: 'button',
+            style: { ...S.btn, marginLeft: '4px' },
+            disabled: busy || turns.length === 0,
+            title: '选择起止轮次并填写摘要，把这段对话压缩成一条摘要',
+            onClick: () => (rangeMode ? closeRangeMode() : openRangeMode()),
+          }, rangeMode ? '取消压缩范围' : '压缩范围'),
+          h('button', {
+            type: 'button',
             style: { ...S.btn, marginLeft: '4px' },
             disabled: busy,
             title: '重新读取会话表面',
@@ -1680,6 +1980,61 @@ window.__ModuleLoader__.load({
           ? h('div', null,
               h('div', { style: S.err }, manual.reason),
               h('div', { style: S.code }, manual.line))
+          : null,
+        rangeMode
+          ? h('div', {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                padding: '8px',
+                border: '1px solid var(--dsw-alias-border-subtle, rgba(0,0,0,0.1))',
+                borderRadius: '8px',
+              },
+            },
+              h('div', { style: S.note },
+                '压缩范围：' +
+                  (rangeFromLabel === null ? '起点未选' : `起点第 ${rangeFromLabel} 轮`) +
+                  ' · ' +
+                  (rangeToLabel === null ? '终点未选' : `终点第 ${rangeToLabel} 轮`) +
+                  '（在下方轮次卡片上点「选为起点 / 选为终点」）'),
+              h('textarea', {
+                value: rangeSummary,
+                rows: 3,
+                placeholder: '输入要写入上下文的摘要正文（非空、不超过 4000 字，且替换后必须短于原文）',
+                style: {
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  resize: 'vertical',
+                  padding: '6px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--dsw-alias-border-subtle, #cbd5e1)',
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontFamily: 'inherit',
+                  fontSize: '12px',
+                },
+                onChange: (event) => setRangeSummary(event && event.target ? event.target.value : ''),
+              }),
+              h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+                h('button', {
+                  type: 'button',
+                  style: S.btn,
+                  disabled: busy,
+                  onClick: () => closeRangeMode(),
+                }, '取消'),
+                h('button', {
+                  type: 'button',
+                  style: S.btn,
+                  disabled: busy
+                    || rangeFromLabel === null
+                    || rangeToLabel === null
+                    || rangeSummary.trim() === '',
+                  title: '把所选轮次替换成这段摘要',
+                  onClick: () => submitRangeCompress(),
+                }, '确认压缩'),
+              ),
+            )
           : null,
         h('div', { style: S.list }, body())
       );

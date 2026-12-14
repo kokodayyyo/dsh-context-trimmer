@@ -524,6 +524,7 @@ function bench(opts = {}) {
     session, run, command, dump, row, act, registered, agent, masks, lifted, handlers, emit,
     tool: registered.find((entry) => entry.def.name === 'trim_context'),
     deleteTool: registered.find((entry) => entry.def.name === 'delete_turn'),
+    compressTool: registered.find((entry) => entry.def.name === 'compress_turns'),
   };
 }
 
@@ -994,11 +995,14 @@ await test('the panel folds the same surface as the Host, row for row', async ()
   const plugin = await loadClientPlugin();
   const shape = (r) => ({
     label: r.label,
+    labelEnd: r.labelEnd,
     userSeq: r.userSeq,
+    endUserSeq: r.endUserSeq,
     startSeq: r.startSeq,
     endSeq: r.endSeq,
     nodeCount: r.nodeCount,
     removed: r.removed,
+    compressed: r.compressed,
     running: r.running,
     trimmed: r.trimmed,
     toolCalls: r.toolCalls,
@@ -1012,11 +1016,14 @@ await test('the panel folds the same surface as the Host, row for row', async ()
     // job, assembled from its own window. Compare structure only.
   });
 
-  for (const scenario of ['fresh', 'trim', 'delete', 'strip']) {
+  for (const scenario of ['fresh', 'trim', 'delete', 'strip', 'compress']) {
     const { session, run, act } = bench({ injectedMidTurn: scenario === 'strip' });
     if (scenario === 'trim') assert.equal(act('trim_tools', 1).kind, 'success');
     if (scenario === 'delete') assert.equal(act('delete_turn', 2).kind, 'success');
     if (scenario === 'strip') assert.equal(act('strip_injected', 1).kind, 'success');
+    if (scenario === 'compress') {
+      assert.equal(run({ action: 'compress_turns', from: 1, to: 2, summary: '压缩摘要' }).kind, 'success');
+    }
 
     const hostRows = JSON.parse(run({ action: 'list_json' }).text).turns;
     const entries = session.log.map((event) => ({ type: 'event', event }));
@@ -1093,6 +1100,22 @@ await test('the settle rule recognises a landed trim', async () => {
   const ok = settledFeedback(pendingTrim, [{ userSeq: 8, trimmed: true, toolCalls: 0, removedChars: 9 }]);
   assert.equal(ok.kind, 'ok');
   assert.match(ok.text, /已修剪第 1 轮/);
+});
+
+await test('the settle rule recognises a landed compression and compressed rows are inert', async () => {
+  const plugin = await loadClientPlugin();
+  const { settledFeedback, rowActions } = plugin.__test;
+  const pending = { id: 4, action: 'compress_turns', label: 1, labelEnd: 2, fromLabel: 1, toLabel: 2 };
+  assert.equal(settledFeedback(pending, [{ label: 1, labelEnd: 1, compressed: false }]), null);
+  const landed = settledFeedback(pending, [{ label: 1, labelEnd: 2, compressed: true }]);
+  assert.equal(landed.kind, 'ok');
+  assert.match(landed.text, /第 1–2 轮/);
+
+  const inert = rowActions({ compressed: true, removed: false, running: false, toolCalls: 3, injectedDurable: 1 });
+  assert.equal(inert.canTrim, false);
+  assert.equal(inert.canDelete, false);
+  assert.equal(inert.canStrip, false);
+  assert.equal(inert.canStripDurable, false);
 });
 
 await test('the panel folds a stock checkpoint the same way the Host does', async () => {
@@ -1864,12 +1887,12 @@ await test('the model tools are registered the 0.3 way, and hidden by a per-agen
   const b = bench();
   // `register(tool)` takes ONE argument in 0.3; a second one is silently ignored,
   // so a `when` in it would be dead code that looks alive.
-  assert.equal(b.registered.length, 2);
+  assert.equal(b.registered.length, 3);
   for (const entry of b.registered) {
     assert.deepEqual(Object.keys(entry), ['def'], 'register must receive only the definition');
     assert.equal(typeof entry.def.execute, 'function');
   }
-  assert.deepEqual(b.registered.map((entry) => entry.def.name).sort(), ['delete_turn', 'trim_context']);
+  assert.deepEqual(b.registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context']);
 
   // Registry-ready shape: raw JSON Schema at the root, not the defineTool DSL.
   const trim = b.tool.def;
@@ -1879,19 +1902,19 @@ await test('the model tools are registered the 0.3 way, and hidden by a per-agen
 
   // Off is expressed as a deny mask on the agent's scope, which is what removes
   // the tool from that agent's step schema.
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn'] }]);
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
-  assert.deepEqual(b.masks, [{ deny: ['delete_turn'] }], 'enabling trim must not uncover delete');
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'enabling trim must not uncover delete');
 
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual(b.masks, [], 'both switches on leaves no deny mask');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'compress keeps its own switch off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
-  assert.deepEqual(b.masks, [{ deny: ['trim_context'] }], 'the delete grant must survive a trim change');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns'] }], 'the delete grant must survive a trim change');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
-  assert.deepEqual(b.masks, [], 'the last set_tool wins');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'the last set_tool wins for trim only');
 });
 
 await test('the mask wiring listens globally and covers the agent lifecycle', () => {
@@ -1924,7 +1947,7 @@ await test('the mask wiring listens globally and covers the agent lifecycle', ()
     },
   };
   b.emit('agent/created', { agent: fresh });
-  assert.deepEqual(active, [{ deny: ['trim_context', 'delete_turn'] }], 'a new agent is masked on creation');
+  assert.deepEqual(active, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }], 'a new agent is masked on creation');
 
   b.emit('agent/created', { agent: fresh });
   assert.equal(active.length, 1, 'a repeated creation replaces the mask instead of stacking it');
@@ -1978,9 +2001,9 @@ await test('a fork does not inherit the switch from the session it copied', () =
   );
 
   // The parent granted trim only: delete stays denied there.
-  assert.deepEqual(masksFor(parent), [{ deny: ['delete_turn'] }]);
-  // The fork granted nothing: both tools stay denied.
-  assert.deepEqual(masksFor(forked), [{ deny: ['trim_context', 'delete_turn'] }]);
+  assert.deepEqual(masksFor(parent), [{ deny: ['delete_turn', 'compress_turns'] }]);
+  // The fork granted nothing: every tool stays denied.
+  assert.deepEqual(masksFor(forked), [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
 });
 
 await test('the tool refuses to run once the switch is off', async () => {
@@ -2229,16 +2252,16 @@ await test('the delete tool is a separate tool, hidden until its OWN switch is o
   assert.equal(b.deleteTool.def.name, 'delete_turn');
   assert.deepEqual(b.deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
 
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn'] }], 'both start off');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }], 'all three start off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
-  assert.deepEqual(b.masks, [{ deny: ['delete_turn'] }], 'the trim switch must not enable delete');
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'the trim switch must not enable delete');
 
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual(b.masks, [], 'both on');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'delete on still leaves compress off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
-  assert.deepEqual(b.masks, [{ deny: ['trim_context'] }], 'the delete switch must not depend on trim');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns'] }], 'the delete switch must not depend on trim');
 });
 
 await test('a legacy {enabled:true} grants trim only, never delete', async () => {
@@ -2248,6 +2271,8 @@ await test('a legacy {enabled:true} grants trim only, never delete', async () =>
   assert.equal(json.tool.mode, 'ask');
   assert.equal(json.deleteTool.mode, 'off');
   assert.equal(json.deleteTool.name, 'delete_turn');
+  assert.equal(json.compressTool.mode, 'off');
+  assert.equal(json.compressTool.name, 'compress_turns');
 });
 
 await test('the delete tool refuses to run once its switch is off', async () => {
@@ -2263,7 +2288,7 @@ await test('the delete tool refuses to run once its switch is off', async () => 
   // A trim grant must not open the delete tool's execute path either.
   const other = bench();
   other.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
-  assert.deepEqual(other.masks, [{ deny: ['delete_turn'] }], 'the mask still hides delete');
+  assert.deepEqual(other.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'the mask still hides delete');
   const error = await failure(callDeleteTool(other, { action: 'list' }));
   assert.ok(error);
   assert.match(error.message, /已关闭/);
@@ -2418,6 +2443,354 @@ await test('a user delete still records the user as the author', () => {
   const summary = b.session.log.find((e) => e.type === 'compaction/summary');
   assert.equal(summary.data.trimmer.by, 'user');
   assert.match(summary.data.summary[0].text, /用户手动移除/);
+});
+
+/* ------------------------------------------------------------ compression */
+
+await test('compress_turns writes one wide transaction and replaces the whole range', () => {
+  const b = deleteBench();
+  const before = b.dump();
+  const fromRow = before.find((r) => r.label === 1);
+  const toRow = before.find((r) => r.label === 2);
+  const seqBefore = b.session.seq;
+
+  const res = b.run({ action: 'compress_turns', from: 1, to: 2, summary: '压缩摘要' });
+  assert.equal(res.kind, 'success', res.text);
+  assert.match(res.text, /已将第 1–2 轮压缩为摘要/);
+  assert.equal(b.session.seq, seqBefore + 4, 'one atomic four-event batch');
+  assert.equal(b.session.log.filter((e) => e.type === 'compaction/summary').length, 1);
+
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.mode, 'compress');
+  assert.equal(summary.data.trimmer.label, 1);
+  assert.equal(summary.data.trimmer.labelEnd, 2);
+  assert.equal(summary.data.trimmer.userSeq, fromRow.userSeq);
+  assert.equal(summary.data.trimmer.endUserSeq, toRow.userSeq);
+  assert.equal(summary.data.trimmer.by, 'user');
+  assert.match(summary.data.summary[0].text, /用户手动压缩/);
+
+  const checkpoint = b.session.log.find(
+    (e) => e.type === 'user/message' && (e.data.source || {}).kind === 'compact-checkpoint',
+  );
+  assert.match(checkpoint.data.content[0].text, /第 1–2 轮问答已压缩为以下摘要/);
+  assert.match(checkpoint.data.content[0].text, /压缩摘要/);
+  assert.deepEqual(checkpoint.surfaceOp, { op: 'replace', startSeq: fromRow.startSeq, endSeq: toRow.endSeq });
+
+  const rows = b.dump();
+  assert.deepEqual(
+    rows.map((r) => [r.label, r.labelEnd, r.compressed, r.removed]),
+    [[1, 2, true, false], [3, 3, false, false], [4, 4, false, false], [5, 5, false, false]],
+  );
+  assert.equal(b.row(1).canTrim, false);
+  assert.equal(b.row(1).canDelete, false);
+  assert.equal(b.row(1).canStrip, false);
+  assert.match(b.run({ action: 'list' }).text, /第 1–2 轮 · 【已压缩】/);
+  assertRestorable(b.session.log);
+});
+
+await test('labels survive compression and later turns keep their numbers', () => {
+  const b = deleteBench();
+  assert.equal(b.run({ action: 'compress_turns', from: 1, to: 2, summary: '摘要' }).kind, 'success');
+
+  b.session.append('turn/start', { turn: 6 });
+  b.session.append('user/message', {
+    id: 'u6', role: 'user', content: [{ type: 'text', text: 'Q6 问题六' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  b.session.append('assistant/message', {
+    turn: 6, step: 1, stream: [],
+    message: {
+      id: 'a6', role: 'assistant', content: [{ type: 'text', text: 'A6 回答六' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  b.session.append('turn/end', { turn: 6, reason: { kind: 'stop' } });
+
+  assert.deepEqual(b.dump().map((r) => r.label), [1, 3, 4, 5, 6]);
+  assert.equal(b.row(6).turn, 6);
+
+  const c = bench();
+  const single = c.run({ action: 'compress_turns', from: 2, to: 2, summary: '短' });
+  assert.equal(single.kind, 'success', single.text);
+  assert.equal(c.row(2).compressed, true);
+  assert.equal(c.row(2).labelEnd, 2);
+  const checkpoint = c.session.log.find(
+    (e) => e.type === 'user/message' && (e.data.source || {}).kind === 'compact-checkpoint',
+  );
+  assert.match(checkpoint.data.content[0].text, /第 2 轮问答已压缩为以下摘要/);
+});
+
+await test('compress rejects bad summaries and ranges before writing anything', () => {
+  const b = deleteBench();
+  const cases = [
+    [{ from: 1, to: 2, summary: '   ' }, /非空/],
+    [{ from: 1, to: 2, summary: 'x'.repeat(4001) }, /4000/],
+    [{ from: 1, to: 2, summary: '长'.repeat(200) }, /不比原文/],
+    [{ from: 3, to: 1, summary: '短' }, /from <= to/],
+    [{ from: 99, to: 100, summary: '短' }, /没有找到压缩起点/],
+  ];
+  for (const [payload, pattern] of cases) {
+    const before = b.session.seq;
+    const res = b.run({ action: 'compress_turns', ...payload });
+    assert.equal(res.kind, 'error', res.text);
+    assert.match(res.text, pattern);
+    assert.equal(b.session.seq, before, 'a refused compression must not advance the log');
+  }
+  assertRestorable(b.session.log);
+});
+
+await test('compress_turns accepts the panel payload and rejects a mismatched anchor', () => {
+  const b = deleteBench();
+  const rows = b.dump();
+  const res = b.run({
+    action: 'compress_turns', from: 1, to: 2, summary: '摘要',
+    fromUserSeq: rows[0].userSeq, toUserSeq: rows[1].userSeq,
+  });
+  assert.equal(res.kind, 'success', res.text);
+
+  const c = deleteBench();
+  const before = c.session.seq;
+  const bad = c.run({
+    action: 'compress_turns', from: 1, to: 2, summary: '摘要',
+    fromUserSeq: 999999, toUserSeq: c.dump()[1].userSeq,
+  });
+  assert.equal(bad.kind, 'error');
+  assert.match(bad.text, /不一致/);
+  assert.equal(c.session.seq, before);
+});
+
+await test('compress accepts a removed interior and refuses compressed or running ranges', () => {
+  const b = deleteBench();
+  assert.equal(b.run({ action: 'delete_turn', turn: 2 }).kind, 'success');
+  const res = b.run({ action: 'compress_turns', from: 1, to: 3, summary: '摘要' });
+  assert.equal(res.kind, 'success', res.text);
+  assert.equal(b.row(1).compressed, true);
+  assert.equal(b.row(1).labelEnd, 3);
+  assert.deepEqual(b.dump().map((r) => r.label), [1, 4, 5]);
+
+  const c = deleteBench();
+  assert.equal(c.run({ action: 'compress_turns', from: 2, to: 3, summary: '摘要' }).kind, 'success');
+  const before = c.session.seq;
+  const inside = c.run({ action: 'compress_turns', from: 1, to: 4, summary: '摘要' });
+  assert.equal(inside.kind, 'error');
+  assert.match(inside.text, /已压缩/);
+  assert.equal(c.session.seq, before);
+
+  const r = deleteBench({ leaveLastTurnOpen: true });
+  const running = r.dump().find((t) => t.running);
+  assert.ok(running, 'the fixture must leave one turn open');
+  const err = r.run({ action: 'compress_turns', from: 1, to: running.label, summary: '摘要' });
+  assert.equal(err.kind, 'error');
+  assert.match(err.text, /进行中/);
+  assert.equal(r.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('compress refuses a foreign checkpoint inside the range and unsettled tool calls', () => {
+  const b = bench();
+  const rows = b.dump();
+  const target = rows.find((r) => r.label === 2);
+  const nodes = b.session.surface.nodes;
+  const shadowed = nodes.slice(nodes.indexOf(target.startSeq), nodes.indexOf(target.endSeq) + 1);
+  const start = b.session.append('compaction/start', { compactionId: 'foreign-range', turn: null });
+  const summary = b.session.append('compaction/summary', {
+    compactionId: 'foreign-range',
+    summary: [{ type: 'text', text: 'foreign summary' }],
+    shadowedRange: { start: target.startSeq, end: target.endSeq },
+    shadowedSeqs: shadowed,
+    shadowedTokenCount: 1,
+  });
+  b.session.append('user/message', {
+    id: 'foreign-range-cp', role: 'user', content: [{ type: 'text', text: 'foreign summary' }],
+    source: { kind: 'compact-checkpoint', compactionId: 'foreign-range' },
+  }, {
+    surfaceOp: { op: 'replace', startSeq: target.startSeq, endSeq: target.endSeq },
+    sourceEventSeqs: [start.seq, summary.seq, ...shadowed],
+  });
+  b.session.append('compaction/end', { compactionId: 'foreign-range', turn: null });
+  const before = b.session.seq;
+  const res = b.run({ action: 'compress_turns', from: 1, to: 2, summary: '摘要' });
+  assert.equal(res.kind, 'error');
+  assert.match(res.text, /外部压缩检查点/);
+  assert.equal(b.session.seq, before);
+
+  const c = bench({ leaveLastTurnOpen: true });
+  c.session.append('turn/end', { turn: 3, reason: { kind: 'stop' } });
+  const seqBefore = c.session.seq;
+  const unsettled = c.run({ action: 'compress_turns', from: 1, to: 3, summary: '摘要' });
+  assert.equal(unsettled.kind, 'error');
+  assert.match(unsettled.text, /未返回结果/);
+  assert.equal(c.session.seq, seqBefore);
+});
+
+const COMPRESS_CONFIRM = { answers: [{ id: 'q', selected: ['确认压缩'] }] };
+const callCompressTool = (bench, args) => bench.compressTool.def.execute(args, {
+  agent: { session: bench.session },
+  signal: new AbortController().signal,
+  callId: 'call-model-compress',
+});
+
+await test('the compress tool is separate and has its own switch', async () => {
+  const b = deleteBench();
+  assert.equal(b.compressTool.def.name, 'compress_turns');
+  assert.deepEqual(b.compressTool.def.parameters.properties.action.enum, ['list', 'compress']);
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
+
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }]);
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }]);
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
+  assert.deepEqual(b.masks, []);
+
+  const json = JSON.parse(b.run({ action: 'list_json' }).text);
+  assert.deepEqual(json.compressTool, { name: 'compress_turns', mode: 'ask', enabled: true });
+  assert.equal(json.tool.mode, 'direct');
+  assert.equal(json.deleteTool.mode, 'direct');
+
+  const listed = JSON.parse((await callCompressTool(b, { action: 'list' })).text);
+  assert.deepEqual(listed.compressible.map((row) => row.turn), [1, 2, 3]);
+  assert.equal(listed.trimmable, undefined);
+  assert.equal(listed.deletable, undefined);
+  assert.equal(listed.recentProtected, 2);
+  assert.match(listed.note, /压缩区间端点/);
+});
+
+await test('a model compress shows the summary and writes an attributed range summary', async () => {
+  const questions = fakeQuestions(COMPRESS_CONFIRM);
+  const b = deleteBench({ questions });
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
+  const out = await callCompressTool(b, {
+    action: 'compress', from: 1, to: 2, summary: '这两轮只留摘要', reason: '这两轮只是探索',
+  });
+
+  assert.equal(questions.calls.length, 1);
+  const card = questions.calls[0].questions[0];
+  assert.equal(card.header, '确认压缩');
+  assert.match(card.question, /第 1–2 轮/);
+  assert.match(card.detail, /这两轮只是探索/);
+  assert.match(card.detail, /问：Q1 问题一/);
+  assert.match(card.detail, /答：A1 回答一/);
+  assert.match(card.detail, /摘要（/);
+  assert.match(card.detail, /不可撤销/);
+  assert.deepEqual(card.options.map((option) => option.label), ['确认压缩', '取消']);
+
+  assert.match(out.text, /已将第 1–2 轮压缩为摘要/);
+  const summary = b.session.log.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.equal(summary.data.trimmer.mode, 'compress');
+  assert.equal(summary.data.trimmer.label, 1);
+  assert.equal(summary.data.trimmer.labelEnd, 2);
+  assert.match(summary.data.summary[0].text, /模型按用户开启的能力压缩/);
+  assert.equal(b.row(1).compressed, true);
+  assert.equal(b.row(1).labelEnd, 2);
+  assertRestorable(b.session.log);
+});
+
+await test('cancelling, feedback and dryRun on compress write nothing', async () => {
+  for (const answer of [
+    { answers: [{ id: 'q', selected: ['取消'] }] },
+    { answers: [] },
+    { answers: [{ id: 'q', selected: [], custom: '不要压缩' }] },
+  ]) {
+    const questions = fakeQuestions(answer);
+    const b = deleteBench({ questions });
+    b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
+    const out = await callCompressTool(b, { action: 'compress', from: 1, to: 2, summary: '摘要' });
+    if (answer.answers[0] && answer.answers[0].custom) {
+      assert.match(out.text, /不要压缩/);
+      assert.match(out.text, /未做任何修改/);
+    } else {
+      assert.match(out.text, /取消|没有.*确认/);
+    }
+    assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+  }
+
+  const questions = fakeQuestions(COMPRESS_CONFIRM);
+  const b = deleteBench({ questions });
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
+  const dry = await callCompressTool(b, { action: 'compress', from: 1, to: 2, summary: '摘要', dryRun: true });
+  assert.match(dry.text, /未写入/);
+  assert.match(dry.text, /压缩/);
+  assert.match(dry.text, /token/);
+  assert.equal(questions.calls.length, 0, 'dryRun must not show a card');
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('a direct compress needs no card and protects the model tail', async () => {
+  const questions = fakeQuestions(COMPRESS_CONFIRM);
+  const b = deleteBench({ questions });
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'direct' });
+
+  for (const range of [[4, 5], [1, 5]]) {
+    const error = await failure(callCompressTool(b, {
+      action: 'compress', from: range[0], to: range[1], summary: '摘要',
+    }));
+    assert.ok(error, `range ${range.join('-')} is inside the retention window`);
+    assert.match(error.message, /最近 2 轮/);
+  }
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+
+  const out = await callCompressTool(b, { action: 'compress', from: 1, to: 3, summary: '摘要' });
+  assert.match(out.text, /已将第 1–3 轮压缩为摘要/);
+  assert.equal(questions.calls.length, 0, 'direct must not ask');
+  assertRestorable(b.session.log);
+});
+
+await test('recent protection uses surface labels, not the agent-loop turn number', async () => {
+  const b = deleteBench();
+  // A long real session can have opened turn 59 while the current surface has
+  // only six registered turns. The old max(label, openTurnNumber) hid the
+  // protection window completely in that case.
+  b.session.append('turn/start', { turn: 50 });
+  b.session.append('user/message', {
+    id: 'u50', role: 'user', content: [{ type: 'text', text: 'Q50 问题' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  b.session.append('assistant/message', {
+    turn: 50, step: 1, stream: [],
+    message: {
+      id: 'a50', role: 'assistant', content: [{ type: 'text', text: 'A50 回答' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'direct' });
+
+  const listed = JSON.parse((await callCompressTool(b, { action: 'list' })).text);
+  assert.deepEqual(listed.compressible.map((row) => row.turn), [1, 2, 3, 4]);
+  assert.equal(listed.recentProtected, 1, 'turn 5 is protected; the running turn 6 is not a candidate');
+
+  for (const range of [[4, 5], [5, 5]]) {
+    const error = await failure(callCompressTool(b, {
+      action: 'compress', from: range[0], to: range[1], summary: '摘要',
+    }));
+    assert.ok(error);
+    assert.match(error.message, /最近 2 轮/);
+  }
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
+});
+
+await test('the compress tool refuses when its own switch is off and rejects other actions', async () => {
+  const b = deleteBench();
+  assert.ok(await failure(callCompressTool(b, { action: 'list' })), 'off must refuse');
+  b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
+  assert.ok(await failure(callCompressTool(b, { action: 'list' })), 'trim must not enable compress');
+  b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
+  assert.ok(await failure(callCompressTool(b, { action: 'list' })), 'delete must not enable compress');
+  b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
+  assert.equal(typeof (await callCompressTool(b, { action: 'list' })).text, 'string');
+
+  for (const args of [{ action: 'delete', turn: 1 }, { action: 'trim', turn: 1 }]) {
+    const error = await failure(callCompressTool(b, args));
+    assert.ok(error);
+    assert.match(error.message, /未知 action/);
+  }
+  for (const args of [
+    { action: 'compress', from: 1, to: 2, summary: '   ' },
+    { action: 'compress', from: 2, to: 1, summary: '摘要' },
+    { action: 'compress', from: 1, to: 2 },
+  ]) {
+    const error = await failure(callCompressTool(b, args));
+    assert.ok(error);
+  }
+  assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
 });
 
 

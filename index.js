@@ -42,14 +42,16 @@
  *   list_json       — the same data as JSON (the sidebar panel's source).
  *   trim_tools      — collapse a turn's assistant/tool span into one answer.
  *   delete_turn     — replace a whole turn with a removal checkpoint.
+ *   compress_turns  — replace a range of turns with one summary checkpoint.
  *   strip_injected  — drop a turn's injected context, keeping the question.
  *   set_tool        — set ONE model capability's authority for this session:
- *                     { tool: 'trim' | 'delete', mode: off | ask | direct }.
+ *                     { tool: 'trim' | 'delete' | 'compress', mode: off | ask | direct }.
  *                     Absent `tool` means `trim` (the older shape).
  *
- * The model gets two separately switched tools, `trim_context` and
- * `delete_turn`. A switch at `off` removes that tool's definition from the
- * step's schema entirely, so it costs no tokens and cannot be called. In `ask`
+ * The model gets three separately switched tools, `trim_context`,
+ * `delete_turn` and `compress_turns`. A switch at `off` removes that tool's
+ * definition from the step's schema entirely, so it costs no tokens and cannot
+ * be called. In `ask`
  * (the default once enabled) an action is a PROPOSAL: it is shown to the user
  * as a question card and only written on confirmation; typed feedback is handed
  * back to the model to re-plan, and a skipped card is a cancel. `direct` skips
@@ -70,7 +72,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b28-dsh-030';
+const HOST_BUILD = 'b30-dsh-030';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -78,6 +80,10 @@ const COMPACT_KIND = 'compact-checkpoint';
 const TRIM_MODE = 'trim';
 const REMOVE_MODE = 'remove';
 const STRIP_MODE = 'strip';
+const COMPRESS_MODE = 'compress';
+
+/** The generated range prefix plus a summary replaces a span of turns. */
+const MAX_SUMMARY_CHARS = 4000;
 
 /**
  * Markers written by the pre-checkpoint build. They are still recognized so a
@@ -110,13 +116,14 @@ const BY_MODEL = 'model';
 /** The model-facing tools this plugin registers. */
 const MODEL_TOOL = 'trim_context';
 const DELETE_TOOL = 'delete_turn';
+const COMPRESS_TOOL = 'compress_turns';
 
 /**
- * The two model-facing capabilities.
+ * The three model-facing capabilities.
  *
- * They are separate TOOLS, not two actions of one tool, because each switch
- * must hide only its own capability: a per-agent deny mask names exact tools,
- * so a shared tool would force "hide trim" to hide delete as well — and a
+ * They are separate TOOLS, not actions of one tool, because each switch must
+ * hide only its own capability: a per-agent deny mask names exact tools, so a
+ * shared tool would force "hide trim" to hide delete as well — and a
  * visible-but-refused action is a token cost plus a trap.
  *
  * One table keeps the five places that must agree (list, plan, cost, card,
@@ -139,6 +146,15 @@ const CAPABILITY = {
     listKey: 'deletable',
     can: 'canDelete',
     plan: (session, plan, group, trims) => planDelete(session, plan, group, trims),
+  },
+  compress: {
+    tool: COMPRESS_TOOL,
+    action: 'compress',
+    noun: '压缩',
+    listKey: 'compressible',
+    // A compress endpoint must be a live turn the delete planner would accept;
+    // the range planner adds the cross-turn rules and the summary constraints.
+    can: 'canDelete',
   },
 };
 
@@ -286,6 +302,15 @@ function isRemovedMarker(ev, trims) {
   if (src && src.kind === LEGACY_DELETE_KIND) return true;
   const meta = checkpointMeta(ev, trims);
   return Boolean(meta) && meta.mode === REMOVE_MODE;
+}
+
+/** A range-summary checkpoint written by this plugin. */
+function isCompressMarker(ev, trims) {
+  if (!ev || ev.type !== 'user/message') return false;
+  const src = (ev.data || {}).source;
+  if (!src || src.kind !== COMPACT_KIND) return false;
+  const meta = checkpointMeta(ev, trims);
+  return Boolean(meta) && meta.mode === COMPRESS_MODE;
 }
 
 /**
@@ -447,6 +472,8 @@ function groupTurns(session, nodes, log, trims) {
       assistantTurn: null,
       userSeq,
       removed,
+      compressed: false,
+      meta: null,
       seqs: [],
       events: [],
       injected: [],
@@ -470,6 +497,20 @@ function groupTurns(session, nodes, log, trims) {
 
     if (isRemovedMarker(ev, trims)) {
       const group = open(null, true);
+      group.meta = checkpointMeta(ev, trims);
+      group.seqs.push(seq);
+      group.events.push(ev);
+      groups.push(group);
+      current = null;
+      continue;
+    }
+
+    // A range-summary checkpoint is a row of its own too: it stands for every
+    // turn it replaced, and its metadata carries both ends of that range.
+    if (isCompressMarker(ev, trims)) {
+      const group = open(null, false);
+      group.compressed = true;
+      group.meta = checkpointMeta(ev, trims);
       group.seqs.push(seq);
       group.events.push(ev);
       groups.push(group);
@@ -519,15 +560,41 @@ function groupTurns(session, nodes, log, trims) {
   const turn = openTurnNumber(log);
   const lastLabel = groups.length;
 
+  // Labels are assigned in surface order, but a compressed row consumes the
+  // whole recorded range. That is what keeps every later label stable, even
+  // though several old rows now live inside one node.
+  let nextLabel = 1;
   return groups.map((g, index) => {
     const running = !g.removed
+      && !g.compressed
       && turn !== null
       && index + 1 === lastLabel
       && (g.assistantTurn === null || g.assistantTurn === turn);
+    const meta = g.meta || {};
+    let label;
+    let labelEnd;
+    if (g.compressed) {
+      const from = Number.isSafeInteger(meta.label) && meta.label > 0 ? meta.label : nextLabel;
+      const to = Number.isSafeInteger(meta.labelEnd) && meta.labelEnd >= from ? meta.labelEnd : from;
+      label = from;
+      labelEnd = to;
+      nextLabel = to + 1;
+    } else if (g.removed) {
+      label = Number.isSafeInteger(meta.label) && meta.label > 0 ? meta.label : nextLabel;
+      labelEnd = label;
+      nextLabel = label + 1;
+    } else {
+      label = nextLabel;
+      labelEnd = label;
+      nextLabel += 1;
+    }
     return {
-      label: index + 1,
+      label,
+      labelEnd,
       removed: g.removed,
+      compressed: g.compressed,
       running,
+      meta,
       assistantTurn: g.assistantTurn,
       userSeq: g.userSeq,
       startSeq: g.seqs[0],
@@ -569,13 +636,16 @@ function describeTurn(group, session, log, trims, plan, blocked, ranges) {
     return {
       turn: group.label,
       label: group.label,
+      labelEnd: group.label,
       removed: true,
+      compressed: false,
       running: false,
       trimmed: false,
       startSeq: group.startSeq,
       endSeq: group.endSeq,
       nodeCount: group.seqs.length,
       userSeq: null,
+      endUserSeq: null,
       toolCalls: 0,
       logToolCalls: 0,
       removedChars: 0,
@@ -592,6 +662,45 @@ function describeTurn(group, session, log, trims, plan, blocked, ranges) {
       blockedReason: '',
       user: '',
       assistant: '',
+    };
+  }
+
+  if (group.compressed) {
+    const meta = group.meta || {};
+    const checkpoint = group.events.find((ev) => isCompressMarker(ev, trims));
+    const summaryPreview = checkpoint ? previewOf((checkpoint.data || {}).content, 160) : '';
+    return {
+      turn: group.label,
+      label: group.label,
+      labelEnd: group.labelEnd,
+      removed: false,
+      compressed: true,
+      running: false,
+      trimmed: false,
+      startSeq: group.startSeq,
+      endSeq: group.endSeq,
+      nodeCount: group.seqs.length,
+      userSeq: Number.isSafeInteger(meta.userSeq) ? meta.userSeq : null,
+      endUserSeq: Number.isSafeInteger(meta.endUserSeq) ? meta.endUserSeq : null,
+      toolCalls: 0,
+      logToolCalls: 0,
+      removedChars: 0,
+      injectedCount: 0,
+      injectedKinds: [],
+      injectedChars: 0,
+      injectedEphemeral: 0,
+      injectedDurable: 0,
+      injectedStripped: false,
+      canTrim: false,
+      canDelete: false,
+      canStrip: false,
+      canStripDurable: false,
+      blockedReason: '',
+      trimReason: '已压缩的摘要不能再修剪。',
+      deleteReason: '已压缩的摘要不能再删除。',
+      stripReason: '已压缩的摘要没有可清除的注入。',
+      user: '',
+      assistant: summaryPreview,
     };
   }
 
@@ -683,12 +792,15 @@ function describeTurn(group, session, log, trims, plan, blocked, ranges) {
   return {
     turn: group.label,
     label: group.label,
+    labelEnd: group.label,
     removed: false,
+    compressed: false,
     running: group.running,
     startSeq: group.startSeq,
     endSeq: group.endSeq,
     nodeCount: group.seqs.length,
     userSeq: group.userSeq,
+    endUserSeq: null,
     toolCalls: surfaceToolCalls,
     logToolCalls,
     // Characters the collapsed tool chatter still occupies in the log.
@@ -869,7 +981,8 @@ function fail(text) {
 }
 
 function findTurn(session, nodes, payload, log, trims) {
-  const groups = groupTurns(session, nodes, log, trims).filter((g) => !g.removed);
+  const groups = groupTurns(session, nodes, log, trims)
+    .filter((g) => !g.removed && !g.compressed);
   if (groups.length === 0) return null;
 
   // The caller's identifier must match exactly. Falling through to a weaker one
@@ -1040,7 +1153,9 @@ function writeCheckpoint(ctx, session, opts) {
     trimmer: {
       mode: opts.mode,
       label: opts.label,
+      ...(opts.labelEnd === undefined ? {} : { labelEnd: opts.labelEnd }),
       userSeq: opts.userSeq === undefined ? null : opts.userSeq,
+      ...(opts.endUserSeq === undefined ? {} : { endUserSeq: opts.endUserSeq }),
       // Who asked for it. `repair` only proves THIS plugin wrote the bracket;
       // this field is the audit trail the panel and the log agree on.
       by: opts.by === BY_MODEL ? BY_MODEL : BY_USER,
@@ -1346,6 +1461,249 @@ function deleteTurn(session, payload, env) {
   );
 }
 
+/** Reject a span that already contains one of our range summaries. */
+function compressedCheckpointInside(session, index, span, trims) {
+  for (let i = span.start; i <= span.end; i += 1) {
+    if (isCompressMarker(session.eventAt(index.nodes[i]), trims)) return true;
+  }
+  return false;
+}
+
+/**
+ * Visible text size of a shadowed surface span.
+ *
+ * The generated range prefix counts toward the replacement, so a summary is
+ * only accepted when the whole replacement is strictly shorter than what it
+ * replaces. Tiny turns are therefore refused: compressing them would grow the
+ * context instead of shrinking it.
+ */
+function compressSourceChars(session, shadowed) {
+  let chars = 0;
+  for (const seq of shadowed) {
+    const ev = session.eventAt(seq);
+    if (!ev) continue;
+    const data = ev.data || {};
+    if (ev.type === 'tool/call') {
+      if (typeof data.arguments === 'string') chars += data.arguments.length;
+      continue;
+    }
+    const isMessage = ev.type === 'user/message'
+      || ev.type === 'assistant/message'
+      || ev.type === 'tool/result'
+      || ev.type === 'system/message'
+      || ev.type === 'developer/message';
+    if (!isMessage) continue;
+    const message = ev.type === 'user/message' ? data : data.message;
+    const content = message && message.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block) continue;
+      if (typeof block.text === 'string') chars += block.text.length;
+      if (block.type === 'tool-call' && typeof block.arguments === 'string') {
+        chars += block.arguments.length;
+      }
+    }
+  }
+  return chars;
+}
+
+/** The exact checkpoint text for one compressed range. */
+function compressCheckpointText(summary, fromLabel, toLabel) {
+  return `（${turnRangeText(fromLabel, toLabel)}问答已压缩为以下摘要；原文已从上下文中移除）\n${summary}`;
+}
+
+/**
+ * Plan `compress_turns` for one range.
+ *
+ * The whole x..y span is replaced by ONE checkpoint, not by deleting x..y-1 and
+ * patching y in separate transactions: the single batch is atomic and keeps the
+ * pair-closing rules in one place.
+ */
+function planCompress(session, plan, fromGroup, toGroup, trims, summary, opts = {}) {
+  if (fromGroup.label > toGroup.label) {
+    return { error: `压缩范围必须满足 from <= to（当前是第 ${fromGroup.label} 轮 → 第 ${toGroup.label} 轮）。` };
+  }
+  if (fromGroup.running) return { error: refuseRunningText(fromGroup, '压缩') };
+  if (toGroup.running) return { error: refuseRunningText(toGroup, '压缩') };
+
+  const log = opts.log || logEvents(session);
+  const groups = opts.groups || groupTurns(session, plan.index.nodes, log, trims);
+
+  // A compressed row's label is the first label of its range; compare labels
+  // through labelEnd so a range that merely contains one is refused as well.
+  for (const g of groups) {
+    if (!g.compressed) continue;
+    const end = Number.isSafeInteger(g.labelEnd) ? g.labelEnd : g.label;
+    if (g.label <= toGroup.label && end >= fromGroup.label) {
+      return {
+        error: `压缩范围包含已压缩的${turnRangeText(g.label, end)}摘要，不能再次压缩；请选未压缩的轮次。`,
+      };
+    }
+  }
+
+  // Every live turn inside the range must be finished and settled. A removed
+  // interior row is just a placeholder and carries no content to protect.
+  for (const g of groups) {
+    if (g.removed || g.compressed) continue;
+    if (g.label < fromGroup.label || g.label > toGroup.label) continue;
+    if (g.running) return { error: refuseRunningText(g, '压缩') };
+    const unsettled = hasUnsettledToolCall(g);
+    if (unsettled) {
+      return {
+        error: `第 ${g.label} 轮还有工具调用未返回结果（${unsettled.name}），现在压缩会让` +
+          '随后返回的工具结果失去配对、无法发送。请等该轮结束后再压缩。',
+      };
+    }
+  }
+
+  const text = typeof summary === 'string' ? summary.trim() : '';
+  if (text === '') return { error: '压缩需要非空的摘要正文。' };
+  if (text.length > MAX_SUMMARY_CHARS) {
+    return { error: `摘要 ${text.length} 字，超过上限 ${MAX_SUMMARY_CHARS} 字；请缩短摘要。` };
+  }
+
+  const span = closeOverToolPairs(
+    session, plan, fromGroup.startSeq, toGroup.endSeq, toGroup.userSeq, fromGroup.startSeq,
+  );
+  if (!span) {
+    return {
+      error:
+        `${turnRangeText(fromGroup.label, toGroup.label)}的工具调用与相邻轮次交错，压缩会让配对断开` +
+        '或卷进上一个提问，已拒绝。请先修剪相邻轮次再试。',
+    };
+  }
+
+  if (foreignCheckpointInside(session, plan.index, span, trims)) {
+    return {
+      error: `压缩范围内包含一条外部压缩检查点，压缩它会让整段摘要消失。已拒绝。`,
+    };
+  }
+  if (compressedCheckpointInside(session, plan.index, span, trims)) {
+    return { error: '压缩范围内包含一段已压缩的摘要，不能再次压缩。' };
+  }
+
+  const shadowed = plan.index.nodes.slice(span.start, span.end + 1);
+  if (shadowed.length === 0) {
+    return { error: '要压缩的范围已不在当前表面上，请点「刷新」后重试。' };
+  }
+
+  const startSeq = plan.index.nodes[span.start];
+  const surface = surfaceNodes(session);
+  if (surface.length > 0 && surface[0] === startSeq) {
+    const head = session.eventAt(startSeq);
+    if (head && head.type === 'system/message') {
+      return { error: '第一个表面节点是系统提示，不能被压缩遮蔽。' };
+    }
+  }
+
+  const sourceChars = compressSourceChars(session, shadowed);
+  const contentText = compressCheckpointText(text, fromGroup.label, toGroup.label);
+  if (sourceChars <= 0) {
+    return { error: '压缩范围内没有可压缩的正文，无法写入摘要。' };
+  }
+  if (contentText.length >= sourceChars) {
+    return {
+      error:
+        `压缩后的摘要（含范围前缀 ${contentText.length} 字符）不比原文（约 ${sourceChars} 字符）短，` +
+        '未执行。请缩短摘要，或直接删除这些轮次。',
+    };
+  }
+
+  return {
+    span,
+    shadowed,
+    summary: text,
+    content: [{ type: 'text', text: contentText }],
+    sourceChars,
+    summaryChars: text.length,
+    contentChars: contentText.length,
+  };
+}
+
+/**
+ * Write one range compression, shared by the command and the model tool.
+ *
+ * Labels are preferred when present; userSeq anchors win over a stale label if
+ * both were supplied. The plan is recomputed from the current surface, so a
+ * confirmation card that waited minutes cannot write a span that moved.
+ */
+function compressTurns(session, payload, env) {
+  const log = logEvents(session);
+  const trims = trimmerIndex(log);
+  const plan = surfacePlan(session);
+
+  const blocked = transactionBlocker(log);
+  if (blocked) return fail(blocked);
+
+  const fromLabel = Number(payload && payload.from);
+  const toLabel = Number(payload && payload.to);
+  const fromSeq = Number(payload && payload.fromUserSeq);
+  const toSeq = Number(payload && payload.toUserSeq);
+  const hasLabels = Number.isFinite(fromLabel) && Number.isFinite(toLabel);
+  const hasSeqs = Number.isFinite(fromSeq) && Number.isFinite(toSeq);
+  if (!hasLabels && !hasSeqs) {
+    return fail('压缩需要 from 和 to（或 fromUserSeq 和 toUserSeq）。');
+  }
+
+  let fromGroup;
+  let toGroup;
+  if (hasLabels) {
+    if (!Number.isSafeInteger(fromLabel) || !Number.isSafeInteger(toLabel)) {
+      return fail('from/to 必须是整数轮次号。');
+    }
+    fromGroup = findTurn(session, plan.index.nodes, { turn: fromLabel }, log, trims);
+    toGroup = findTurn(session, plan.index.nodes, { turn: toLabel }, log, trims);
+    if (!fromGroup) return fail(`没有找到压缩起点第 ${fromLabel} 轮（可能已被移除或压缩）；先用 list 确认轮次号。`);
+    if (!toGroup) return fail(`没有找到压缩终点第 ${toLabel} 轮（可能已被移除或压缩）；先用 list 确认轮次号。`);
+  } else {
+    if (!Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(toSeq)) {
+      return fail('fromUserSeq/toUserSeq 必须是整数。');
+    }
+    fromGroup = findTurn(session, plan.index.nodes, { userSeq: fromSeq }, log, trims);
+    toGroup = findTurn(session, plan.index.nodes, { userSeq: toSeq }, log, trims);
+    if (!fromGroup) return fail(`没有找到压缩起点的提问（userSeq ${fromSeq}）；先用 list 确认。`);
+    if (!toGroup) return fail(`没有找到压缩终点的提问（userSeq ${toSeq}）；先用 list 确认。`);
+  }
+
+  if (hasLabels && hasSeqs) {
+    if (fromGroup.userSeq !== fromSeq || toGroup.userSeq !== toSeq) {
+      return fail('fromUserSeq / toUserSeq 与轮次号指向的轮次不一致，请刷新后重试。');
+    }
+  }
+
+  if (fromGroup.label > toGroup.label) {
+    return fail(`压缩范围必须满足 from <= to（当前是第 ${fromGroup.label} 轮 → 第 ${toGroup.label} 轮）。`);
+  }
+
+  const planned = planCompress(session, plan, fromGroup, toGroup, trims, payload && payload.summary, { log });
+  if (planned.error) return fail(planned.error);
+
+  const by = env.by === BY_MODEL ? BY_MODEL : BY_USER;
+  const range = turnRangeText(fromGroup.label, toGroup.label);
+  writeCheckpoint(env.ctx, session, {
+    log,
+    sourceCommandId: env.commandId,
+    turn: env.turn,
+    startSeq: plan.index.nodes[planned.span.start],
+    endSeq: plan.index.nodes[planned.span.end],
+    shadowed: planned.shadowed,
+    content: planned.content,
+    summary: (by === BY_MODEL ? '模型按用户开启的能力压缩' : '用户手动压缩') +
+      `${range}问答（折叠 ${planned.shadowed.length} 个表面节点，摘要 ${planned.summaryChars} 字）`,
+    mode: COMPRESS_MODE,
+    label: fromGroup.label,
+    labelEnd: toGroup.label,
+    userSeq: fromGroup.userSeq,
+    endUserSeq: toGroup.userSeq,
+    by,
+  });
+
+  return ok(
+    `已将${range}压缩为摘要（折叠 ${planned.shadowed.length} 个表面节点，摘要 ${planned.summaryChars} 字，` +
+      `约移除 ${Math.max(0, planned.sourceChars - planned.contentChars)} 字符）。`,
+  );
+}
+
 /** Split injected messages into runs that are contiguous on the surface. */
 function injectedRuns(nodes, injected) {
   const runs = [];
@@ -1426,16 +1784,30 @@ function fmtChars(n) {
   return n + ' 字符';
 }
 
+/** `第 5 轮` for one turn, `第 3–9 轮` for a compressed range. */
+function turnRangeText(from, to) {
+  if (!Number.isSafeInteger(to) || to === from) return `第 ${from} 轮`;
+  return `第 ${from}–${to} 轮`;
+}
+
 function rowLines(rows, nodes) {
-  const live = rows.filter((r) => !r.removed).length;
-  const gone = rows.length - live;
+  const live = rows.filter((r) => !r.removed && !r.compressed).length;
+  const gone = rows.filter((r) => r.removed).length;
+  const compressed = rows.filter((r) => r.compressed).length;
   const lines = [
-    `共 ${live} 轮真实提问${gone > 0 ? `（另有 ${gone} 轮已移除）` : ''}（表面节点 ${nodes.length} 个）`,
+    `共 ${live} 轮真实提问${gone > 0 ? `（另有 ${gone} 轮已移除）` : ''}` +
+      `${compressed > 0 ? `（另有 ${compressed} 段已压缩）` : ''}（表面节点 ${nodes.length} 个）`,
     '',
   ];
   for (const r of rows) {
     if (r.removed) {
       lines.push(`第 ${r.label} 轮 · 【已移除】`);
+      lines.push('');
+      continue;
+    }
+    if (r.compressed) {
+      lines.push(`${turnRangeText(r.label, r.labelEnd)} · 【已压缩】`);
+      if (r.assistant) lines.push(`  摘要：${r.assistant}`);
       lines.push('');
       continue;
     }
@@ -1463,6 +1835,7 @@ function rowLines(rows, nodes) {
   lines.push('命令：');
   lines.push('  只留问答：/trim_context {"action":"trim_tools","turn":<轮次>}');
   lines.push('  删除整轮：/trim_context {"action":"delete_turn","turn":<轮次>}');
+  lines.push('  压缩为摘要：/trim_context {"action":"compress_turns","from":<起点>,"to":<终点>,"summary":"<摘要>"}');
   lines.push('  清瞬时注入：/trim_context {"action":"strip_injected","turn":<轮次>}');
   lines.push('  清持久注入：/trim_context {"action":"strip_injected","turn":<轮次>,"includeDurable":true}');
   lines.push('  修复事务：  /trim_context {"action":"repair"}');
@@ -1493,6 +1866,7 @@ function listTurnsJson(session) {
     blocked,
     tool: toolInfo(session),
     deleteTool: deleteToolInfo(session),
+    compressTool: compressToolInfo(session),
   }));
 }
 
@@ -1563,11 +1937,21 @@ function clip(text, limit = PREVIEW_CHARS) {
  * counting rows alone would under-report the tail — and the retention floor
  * would then let the model trim what is actually the previous turn.
  */
-function lastTurnLabel(turns, log) {
+/**
+ * The highest surface turn label.
+ *
+ * Only surface labels are comparable here. `openTurnNumber(log)` is the
+ * agent-loop's own counter (it can be in the hundreds while the current surface
+ * has six turns because of compaction), so mixing it in would make the
+ * recent-turn protection vanish on any long session.
+ */
+function lastTurnLabel(turns) {
   let last = 0;
-  for (const turn of turns) last = Math.max(last, turn.turn);
-  const open = openTurnNumber(log);
-  return open === null ? last : Math.max(last, open);
+  for (const turn of turns) {
+    last = Math.max(last, turn.turn);
+    if (Number.isSafeInteger(turn.labelEnd)) last = Math.max(last, turn.labelEnd);
+  }
+  return last;
 }
 
 /**
@@ -1631,7 +2015,7 @@ function modelTurnList(session, kind = 'trim') {
   const cap = CAPABILITY[kind];
   const { turns } = describeTurns(session);
   const log = logEvents(session);
-  const lastLabel = lastTurnLabel(turns, log);
+  const lastLabel = lastTurnLabel(turns);
   // Collect the candidates first: `turnFacts` scans the log per row, so pricing
   // a 1000-turn session before slicing to 40 would be pure waste.
   const candidates = [];
@@ -1663,7 +2047,9 @@ function modelTurnList(session, kind = 'trim') {
     [cap.listKey]: rows,
     ...(candidates.length > LIMIT ? { omitted: candidates.length - LIMIT } : {}),
     ...(protectedByRecency > 0 ? { recentProtected: protectedByRecency } : {}),
-    note: `只有 ${cap.listKey} 里的轮次可以${cap.noun}；最近 ${MODEL_RECENT_PROTECTED} 轮由插件保护。`,
+    note: kind === 'compress'
+      ? `只有 ${cap.listKey} 里的轮次可以作为压缩区间端点；最近 ${MODEL_RECENT_PROTECTED} 轮由插件保护。`
+      : `只有 ${cap.listKey} 里的轮次可以${cap.noun}；最近 ${MODEL_RECENT_PROTECTED} 轮由插件保护。`,
   });
 }
 
@@ -1676,6 +2062,11 @@ function toolInfo(session) {
 function deleteToolInfo(session) {
   const mode = toolMode(session, 'delete');
   return { name: DELETE_TOOL, mode, enabled: mode !== MODE_OFF };
+}
+
+function compressToolInfo(session) {
+  const mode = toolMode(session, 'compress');
+  return { name: COMPRESS_TOOL, mode, enabled: mode !== MODE_OFF };
 }
 
 /** Cached per-session switch answers, invalidated by any new event. */
@@ -1714,6 +2105,7 @@ function toolModeCache(session) {
   if (cached && cached.seq === session.seq) return cached;
   let trim = MODE_OFF;
   let erase = MODE_OFF;
+  let compress = MODE_OFF;
   const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
   for (const ev of events) {
     if (!ev || ev.type !== 'command/run') continue;
@@ -1729,9 +2121,10 @@ function toolModeCache(session) {
     const mode = resolveMode(parsed);
     if (mode === null) continue;
     if (parsed.tool === 'delete') erase = mode;
+    else if (parsed.tool === 'compress') compress = mode;
     else trim = mode;
   }
-  const entry = { seq: session.seq, trim, delete: erase };
+  const entry = { seq: session.seq, trim, delete: erase, compress };
   TOOL_MODE.set(session.id, entry);
   if (TOOL_MODE.size > 64) TOOL_MODE.delete(TOOL_MODE.keys().next().value);
   return entry;
@@ -1740,7 +2133,9 @@ function toolModeCache(session) {
 function toolMode(session, kind = 'trim') {
   if (!session) return MODE_OFF;
   const entry = toolModeCache(session);
-  return kind === 'delete' ? entry.delete : entry.trim;
+  if (kind === 'delete') return entry.delete;
+  if (kind === 'compress') return entry.compress;
+  return entry.trim;
 }
 
 const MODE_TEXT = {
@@ -1754,6 +2149,11 @@ const MODE_TEXT = {
     [MODE_ASK]: '已开启（需确认）：模型可以提议删除整轮问答，写入前会弹出确认卡片。',
     [MODE_DIRECT]: '已开启（直接删除）：模型不再询问就删除整轮问答（含你的提问），不可撤销。',
   },
+  compress: {
+    [MODE_OFF]: `已关闭：模型看不到 ${COMPRESS_TOOL}。`,
+    [MODE_ASK]: '已开启（需确认）：模型可以提议把若干轮压缩为摘要，写入前会弹出确认卡片。',
+    [MODE_DIRECT]: '已开启（直接压缩）：模型不再询问就删除所选轮次并写入摘要，不可撤销。',
+  },
 };
 
 /**
@@ -1765,7 +2165,11 @@ const MODE_TEXT = {
  * type, a settings write, or a second source of truth.
  */
 function setTool(session, payload) {
-  const kind = payload && payload.tool === 'delete' ? 'delete' : 'trim';
+  const kind = payload && payload.tool === 'delete'
+    ? 'delete'
+    : payload && payload.tool === 'compress'
+      ? 'compress'
+      : 'trim';
   const mode = (payload && resolveMode(payload)) || MODE_OFF;
   TOOL_MODE.delete(session.id);
   return ok(`${MODE_TEXT[kind][mode]}（下一次模型请求生效。）`);
@@ -1817,7 +2221,7 @@ function repairTransaction(session) {
 export function apply(ctx) {
   const dispose = ctx.commands.register({
     name: 'trim_context',
-    description: '查看并修剪当前会话的上下文（list / trim_tools / delete_turn / strip_injected）',
+    description: '查看并修剪当前会话的上下文（list / trim_tools / delete_turn / compress_turns / strip_injected）',
     handler(invocation) {
       const agent = invocation && invocation.agent;
       const sessionId = agent && agent.id;
@@ -1856,6 +2260,7 @@ export function apply(ctx) {
         };
         if (action === 'trim_tools') return trimTools(session, payload, env);
         if (action === 'delete_turn') return deleteTurn(session, payload, env);
+        if (action === 'compress_turns') return compressTurns(session, payload, env);
         if (action === 'strip_injected') return stripInjected(session, payload, env);
         if (action === 'repair') return repairTransaction(session);
         return fail(`未知操作：${String(action)}`);
@@ -2013,8 +2418,8 @@ export function apply(ctx) {
 /**
  * The model-facing tools.
  *
- * `trim` and `delete` are one implementation parameterised by capability, but
- * two separately registered tools: each switch must remove only its own
+ * `trim`, `delete` and `compress` are parameterised by capability, but
+ * registered as separate tools: each switch must remove only its own
  * definition from the step's schema.
  *
  * `strip_injected` stays UI-only: clearing a durable carrier removes guidance
@@ -2056,6 +2461,13 @@ function toolDescription(kind) {
       + '且不可撤销。先用 action=list 取得可删除的轮次号。'
       + '默认需要用户在确认卡片上同意才会写入；用户取消或跳过时不要重复提议同一组轮次。';
   }
+  if (kind === 'compress') {
+    return '查看本会话的问答轮次，并把 from..to 连续若干轮（含端点，允许 from=to）'
+      + '从模型上下文中移除，只留下你提供的一段摘要（插入为 user 检查点）。'
+      + '摘要必须非空、不超过 4000 字，且替换后的内容必须比原文更短；只能作用于已结束的轮次。'
+      + '先用 action=list 取得可压缩的轮次号；默认需要用户在确认卡片上同意才会写入，'
+      + '用户取消或跳过时不要重复提议同一范围。';
+  }
   return '查看本会话的问答轮次，并把某几轮中间的 tool 调用与结果从模型上下文中折叠掉，'
     + '只保留提问与最终回答。只能作用于已经结束的轮次；折叠后这些内容不再出现在后续请求里。'
     + '先用 action=list 取得轮次号。默认需要用户在确认卡片上同意才会写入；'
@@ -2065,6 +2477,36 @@ function toolDescription(kind) {
 /** The schema of one tool. Both share every parameter; only the verbs differ. */
 function toolParameters(kind) {
   const cap = CAPABILITY[kind];
+  if (kind === 'compress') {
+    return {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', cap.action],
+          description: 'list：列出当前可压缩的轮次；compress：把 from..to 轮压缩成一段摘要。',
+        },
+        from: {
+          type: 'integer',
+          description: 'compress 的起始轮次号（含），取自 list 返回的 turn。',
+        },
+        to: {
+          type: 'integer',
+          description: 'compress 的结束轮次号（含），取自 list 返回的 turn；不能落在最近 2 轮保护区。',
+        },
+        summary: {
+          type: 'string',
+          description: '要写入上下文的摘要正文；非空、不超过 4000 字且替换后必须短于原文。',
+        },
+        reason: {
+          type: 'string',
+          description: '给用户看的压缩理由，会显示在确认卡片上。写清为什么这几轮可以只留摘要。',
+        },
+        dryRun: { type: 'boolean', description: 'true 时只返回计划（含 token 估算），不写入、不弹窗。' },
+      },
+      required: ['action'],
+    };
+  }
   const effect = kind === 'delete' ? '删除给定的整轮问答。' : '折叠给定的轮次。';
   return {
     type: 'object',
@@ -2108,6 +2550,7 @@ async function runModelAction(ctx, exec, kind, args) {
   if (mode === MODE_OFF) {
     throw new Error(`模型自主${cap.noun}已关闭：请在「上下文修剪器」面板顶部打开开关`);
   }
+  if (kind === 'compress') return runCompressAction(ctx, exec, args, mode, session);
   if (args.action === 'list') return { text: modelTurnList(session, kind) };
   if (args.action !== cap.action) {
     throw new Error(`未知 action：${String(args.action)}（可用 list / ${cap.action}）`);
@@ -2170,7 +2613,7 @@ function modelPlan(ctx, session, targets, kind = 'trim') {
   const plan = surfacePlan(session);
   const blocked = transactionBlocker(log);
   if (blocked) return { error: blocked };
-  const lastLabel = lastTurnLabel(turns, log);
+  const lastLabel = lastTurnLabel(turns);
   const seen = new Set();
   const items = [];
   for (const target of targets) {
@@ -2241,6 +2684,147 @@ function modelPlanDetail(plan, reason, kind = 'trim') {
   return lines.join('\n');
 }
 
+/** A range proposal: resolves both ends and prices the whole span. */
+function modelCompressPlan(ctx, session, fromLabel, toLabel, summary) {
+  if (fromLabel > toLabel) {
+    return { error: `compress 的范围必须满足 from <= to（当前是第 ${fromLabel} 轮 → 第 ${toLabel} 轮）。` };
+  }
+  const { turns } = describeTurns(session);
+  const log = logEvents(session);
+  const trims = trimmerIndex(log);
+  const plan = surfacePlan(session);
+  const blocked = transactionBlocker(log);
+  if (blocked) return { error: blocked };
+  const from = findTurn(session, plan.index.nodes, { turn: fromLabel }, log, trims);
+  if (!from) return { error: `没有找到第 ${fromLabel} 轮（可能已被移除或压缩）；先用 list 确认。` };
+  const to = findTurn(session, plan.index.nodes, { turn: toLabel }, log, trims);
+  if (!to) return { error: `没有找到第 ${toLabel} 轮（可能已被移除或压缩）；先用 list 确认。` };
+  if (from.label > to.label) {
+    return { error: `compress 的范围必须满足 from <= to（当前是第 ${from.label} 轮 → 第 ${to.label} 轮）。` };
+  }
+  const lastLabel = lastTurnLabel(turns);
+  const protectedHit = from.label > lastLabel - MODEL_RECENT_PROTECTED
+    ? from
+    : to.label > lastLabel - MODEL_RECENT_PROTECTED
+      ? to
+      : null;
+  if (protectedHit) {
+    return { error: `第 ${protectedHit.label} 轮属于最近 ${MODEL_RECENT_PROTECTED} 轮，插件保护它不被模型压缩。` };
+  }
+  const planned = planCompress(session, plan, from, to, trims, summary, { log });
+  if (planned.error) return { error: planned.error };
+  const rows = turns
+    .filter((row) => row.label >= from.label && row.label <= to.label
+      && !row.removed && !row.compressed)
+    .map((row) => ({
+      label: row.label,
+      user: clip(row.user),
+      assistant: clip(row.assistant),
+    }));
+  return {
+    from,
+    to,
+    planned,
+    summary: planned.summary,
+    sourceChars: planned.sourceChars,
+    summaryChars: planned.summaryChars,
+    contentChars: planned.contentChars,
+    tokens: shadowedTokens(ctx, session, planned.shadowed, log),
+    rows,
+  };
+}
+
+/** The range plan as text for `dryRun`. */
+function modelCompressPlanText(plan) {
+  const range = turnRangeText(plan.from.label, plan.to.label);
+  return `计划（未写入，压缩）：\n` +
+    `- ${range} · ${plan.rows.length} 轮 · ${plan.planned.shadowed.length} 个表面节点 · ` +
+    `约 ${plan.tokens} token · 原文约 ${plan.sourceChars} 字符 → 摘要 ${plan.summaryChars} 字符\n` +
+    `- 摘要：${clip(plan.summary, 300)}`;
+}
+
+/** Human-facing detail for the compress confirmation card. */
+function modelCompressDetail(plan, reason) {
+  const lines = [];
+  if (typeof reason === 'string' && reason.trim() !== '') {
+    lines.push(`理由：${clip(reason, 600)}`, '');
+  }
+  const range = turnRangeText(plan.from.label, plan.to.label);
+  lines.push(
+    `建议压缩：${range}（${plan.rows.length} 轮 · ${plan.planned.shadowed.length} 个表面节点 · ` +
+      `约 ${plan.tokens} token · 原文约 ${plan.sourceChars} 字符 → 摘要 ${plan.summaryChars} 字符）`,
+  );
+  for (const row of plan.rows) {
+    lines.push(`- 第 ${row.label} 轮`);
+    if (row.user !== '') lines.push(`  问：${row.user}`);
+    if (row.assistant !== '') lines.push(`  答：${row.assistant}`);
+  }
+  lines.push('');
+  lines.push(`摘要（${plan.summaryChars} 字）：`);
+  lines.push(clip(plan.summary, 800));
+  lines.push('');
+  lines.push('确认后：这些轮次的提问、回答与工具过程一起从模型上下文中移除，只保留这段摘要。');
+  lines.push('此操作不可撤销（日志仍在，但表面不会再展开）。');
+  return lines.join('\n');
+}
+
+/**
+ * The model-facing compress action.
+ *
+ * Its own tool and its own third switch: allowing a model to compress does not
+ * imply allowing it to delete, and vice versa.
+ */
+async function runCompressAction(ctx, exec, args, mode, session) {
+  if (!args || args.action === 'list') return { text: modelTurnList(session, 'compress') };
+  if (args.action !== 'compress') {
+    throw new Error(`未知 action：${String(args.action)}（可用 list / compress）`);
+  }
+  const from = args.from;
+  const to = args.to;
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) {
+    throw new Error('compress 需要整数 from 和 to（先用 list 取得轮次号）');
+  }
+  if (from > to) throw new Error('compress 的范围必须满足 from <= to');
+  if (typeof args.summary !== 'string' || args.summary.trim() === '') {
+    throw new Error('compress 需要非空的 summary 摘要正文');
+  }
+
+  const plan = modelCompressPlan(ctx, session, from, to, args.summary);
+  if (plan.error) throw new Error(plan.error);
+  if (args.dryRun === true) return { text: modelCompressPlanText(plan) };
+
+  const write = () => compressTurns(session, {
+    fromUserSeq: plan.from.userSeq,
+    toUserSeq: plan.to.userSeq,
+    summary: plan.summary,
+  }, {
+    ctx,
+    commandId: undefined,
+    turn: openTurnNumber(logEvents(session)),
+    by: BY_MODEL,
+  }).text;
+
+  if (mode === MODE_DIRECT) return { text: write() };
+
+  const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
+  if (!questions || typeof questions.ask !== 'function') {
+    throw new Error(
+      '无法弹出确认卡片（本组合没有 userQuestions 服务）：请改用面板压缩，'
+      + '或在面板把开关设为「直接压缩」。',
+    );
+  }
+  const answer = await askCompressConfirmation(questions, exec, plan, args.reason);
+  if (answer.kind === 'feedback') {
+    return {
+      text: `用户没有确认，并给出了意见（本次未做任何修改）：${answer.text}\n`
+        + '请按这条意见重新判断；不要重复提议同一范围。',
+    };
+  }
+  if (answer.kind === 'timeout') return { text: '用户没有在 10 分钟内确认，本次压缩已放弃。' };
+  if (answer.kind !== 'confirm') return { text: '用户取消了本次压缩，未做任何修改。' };
+  return { text: write() };
+}
+
 /**
  * Show the proposal as a question card and read the decision.
  *
@@ -2250,9 +2834,7 @@ function modelPlanDetail(plan, reason, kind = 'trim') {
  * with. A skipped answer arrives as an EMPTY selection with no text — that is
  * treated as cancel, never as consent.
  */
-async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
-  const cap = CAPABILITY[kind];
-  const confirm = `确认${cap.noun}`;
+async function askQuestionCard(questions, exec, question, confirm, noun) {
   const controls = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -2263,26 +2845,9 @@ async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
   if (exec.signal && typeof exec.signal.addEventListener === 'function') {
     exec.signal.addEventListener('abort', forward);
   }
-  const labels = plan.items.map((item) => item.group.label).join('、');
   try {
     const answer = await questions.ask({
-      questions: [{
-        id: `${cap.action}-${plan.items.map((item) => item.group.userSeq).join('-')}`,
-        header: `确认${cap.noun}`,
-        question: kind === 'delete'
-          ? `按建议删除第 ${labels} 轮的问答？`
-          : `按建议修剪第 ${labels} 轮的上下文？`,
-        detail: modelPlanDetail(plan, reason, kind),
-        options: [
-          {
-            label: confirm,
-            description: kind === 'delete'
-              ? '写入压缩事务；这一轮的提问与回答都不再进入后续请求'
-              : '写入压缩事务；这些工具过程不再进入后续请求',
-          },
-          { label: '取消', description: '不做任何修改' },
-        ],
-      }],
+      questions: [question],
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
       signal: controls.signal,
     });
@@ -2295,10 +2860,10 @@ async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
     if (timedOut) return { kind: 'timeout' };
     const code = error && error.code;
     if (code === 'DELEGATED_CALLER') {
-      throw new Error(`子代理里无法弹出确认卡片：请在主会话里${cap.noun}，或把开关设为「直接${cap.noun}」。`);
+      throw new Error(`子代理里无法弹出确认卡片：请在主会话里${noun}，或把开关设为「直接${noun}」。`);
     }
     if (code === 'NO_PROVIDER') {
-      throw new Error(`没有可用的确认界面（没有客户端接收提问）：请用面板${cap.noun}。`);
+      throw new Error(`没有可用的确认界面（没有客户端接收提问）：请用面板${noun}。`);
     }
     if (code === 'ASK_ABORTED') return { kind: 'cancel' };
     throw error;
@@ -2308,6 +2873,46 @@ async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
       exec.signal.removeEventListener('abort', forward);
     }
   }
+}
+
+async function askConfirmation(questions, exec, plan, reason, kind = 'trim') {
+  const cap = CAPABILITY[kind];
+  const confirm = `确认${cap.noun}`;
+  const labels = plan.items.map((item) => item.group.label).join('、');
+  const question = {
+    id: `${cap.action}-${plan.items.map((item) => item.group.userSeq).join('-')}`,
+    header: `确认${cap.noun}`,
+    question: kind === 'delete'
+      ? `按建议删除第 ${labels} 轮的问答？`
+      : `按建议修剪第 ${labels} 轮的上下文？`,
+    detail: modelPlanDetail(plan, reason, kind),
+    options: [
+      {
+        label: confirm,
+        description: kind === 'delete'
+          ? '写入压缩事务；这一轮的提问与回答都不再进入后续请求'
+          : '写入压缩事务；这些工具过程不再进入后续请求',
+      },
+      { label: '取消', description: '不做任何修改' },
+    ],
+  };
+  return askQuestionCard(questions, exec, question, confirm, cap.noun);
+}
+
+async function askCompressConfirmation(questions, exec, plan, reason) {
+  const confirm = '确认压缩';
+  const range = turnRangeText(plan.from.label, plan.to.label);
+  const question = {
+    id: `compress-${plan.from.userSeq}-${plan.to.userSeq}`,
+    header: '确认压缩',
+    question: `按建议把${range}压缩为摘要？`,
+    detail: modelCompressDetail(plan, reason),
+    options: [
+      { label: confirm, description: '写入压缩事务；这些轮次只保留一段摘要' },
+      { label: '取消', description: '不做任何修改' },
+    ],
+  };
+  return askQuestionCard(questions, exec, question, confirm, '压缩');
 }
 
 /**

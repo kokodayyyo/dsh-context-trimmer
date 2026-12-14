@@ -136,35 +136,35 @@ function buildSession() {
     message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'S' }], source: { kind: 'system-prompt' } },
   }, { surfaceOp: 'append' });
   session.append('user/message', {
-    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q1' }], source: { kind: 'user' },
+    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q1 question with enough context to summarize' }], source: { kind: 'user' },
   }, { surfaceOp: 'append' });
   session.append('assistant/message', {
     turn: 1, step: 1, stream: [],
     message: {
       id: asstId(), role: 'assistant',
-      content: [{ type: 'text', text: 'reading' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }],
+      content: [{ type: 'text', text: 'reading the target file and its neighbours' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }],
       source: { kind: 'model', provider: 'p', model: 'm' },
     },
   }, { surfaceOp: 'append' });
   session.append('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{}' });
   session.append('tool/result', {
     turn: 1, step: 1,
-    message: { id: 'r1', role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'FILE' }], source: { kind: 'tool', callId: 'c1' } },
+    message: { id: 'r1', role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'FILE CONTENTS WITH ENOUGH DETAIL' }], source: { kind: 'tool', callId: 'c1' } },
   }, { surfaceOp: 'append' });
   session.append('assistant/message', {
     turn: 1, step: 1, stream: [],
-    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A1' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A1 detailed answer' }], source: { kind: 'model', provider: 'p', model: 'm' } },
   }, { surfaceOp: 'append' });
   session.append('step/end', { turn: 1, step: 1 });
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
   session.append('turn/start', { turn: 2 });
   session.append('step/start', { turn: 2, step: 1 });
   session.append('user/message', {
-    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q2' }], source: { kind: 'user' },
+    id: userId(), role: 'user', content: [{ type: 'text', text: 'Q2 follow-up question with enough detail' }], source: { kind: 'user' },
   }, { surfaceOp: 'append' });
   session.append('assistant/message', {
     turn: 2, step: 1, stream: [],
-    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A2' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'A2 detailed follow-up answer' }], source: { kind: 'model', provider: 'p', model: 'm' } },
   }, { surfaceOp: 'append' });
   session.append('step/end', { turn: 2, step: 1 });
   session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
@@ -218,7 +218,26 @@ function harness(session) {
     registered,
     tool: registered.find((t) => t.def.name === 'trim_context'),
     deleteTool: registered.find((t) => t.def.name === 'delete_turn'),
+    compressTool: registered.find((t) => t.def.name === 'compress_turns'),
   };
+}
+
+/** Add one more finished turn so the model retention window leaves turn 1 usable. */
+function appendClosedTurn(session, turn) {
+  session.append('turn/start', { turn });
+  session.append('step/start', { turn, step: 1 });
+  session.append('user/message', {
+    id: userId(), role: 'user', content: [{ type: 'text', text: `Q${turn} closed question` }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn, step: 1, stream: [],
+    message: {
+      id: asstId(), role: 'assistant', content: [{ type: 'text', text: `A${turn} closed answer` }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn, step: 1 });
+  session.append('turn/end', { turn, reason: { kind: 'completed' } });
 }
 
 const results = [];
@@ -268,6 +287,36 @@ await test('delete writes a transaction the real restore accepts', () => {
   const res = invoke({ action: 'delete_turn', userSeq: target.userSeq });
   assert.equal(res.kind, 'success', res.text);
   assert.equal(restoreError([...session.snapshotEvents()]), null);
+});
+
+await test('compress writes a transaction the real restore accepts', () => {
+  const session = buildSession();
+  const { invoke } = harness(session);
+  const rows = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  const res = invoke({ action: 'compress_turns', from: 1, to: 2, summary: 'concise summary' });
+  assert.equal(res.kind, 'success', res.text);
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+
+  const events = [...session.snapshotEvents()];
+  const summary = events.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.mode, 'compress');
+  assert.equal(summary.data.trimmer.label, 1);
+  assert.equal(summary.data.trimmer.labelEnd, 2);
+  assert.equal(summary.data.trimmer.userSeq, rows[0].userSeq);
+  assert.equal(summary.data.trimmer.endUserSeq, rows[1].userSeq);
+  assert.equal(summary.data.provider, 'deepseek');
+  assert.equal(summary.data.model, 'deepseek-v3');
+
+  const checkpoint = events.find(
+    (e) => e.type === 'user/message' && (e.data.source || {}).kind === 'compact-checkpoint',
+  );
+  assert.match(checkpoint.data.content[0].text, /第 1–2 轮问答已压缩为以下摘要/);
+  const after = JSON.parse(invoke({ action: 'list_json' }).text).turns;
+  assert.equal(after.length, 1);
+  assert.equal(after[0].compressed, true);
+  assert.equal(after[0].label, 1);
+  assert.equal(after[0].labelEnd, 2);
 });
 
 await test('a rejected batch member leaves the plugin usable and the log untouched', () => {
@@ -382,26 +431,27 @@ await test('a model trim written inside an open step still restores', async () =
   // BETWEEN a tool/call and its tool/result, while a step is open. The bracket
   // owner is that open turn.
   const session = buildSession();
+  appendClosedTurn(session, 3);
   const { command, tool, registered } = harness(session);
   assert.ok(tool, 'the plugin must register the model-facing tool');
 
-  session.append('turn/start', { turn: 3 });
-  session.append('step/start', { turn: 3, step: 1 });
+  session.append('turn/start', { turn: 4 });
+  session.append('step/start', { turn: 4, step: 1 });
   session.append('assistant/message', {
-    turn: 3, step: 1, stream: [],
+    turn: 4, step: 1, stream: [],
     message: {
       id: asstId(), role: 'assistant',
       content: [{ type: 'tool-call', id: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' }],
       source: { kind: 'model', provider: 'p', model: 'm' },
     },
   }, { surfaceOp: 'append' });
-  session.append('tool/call', { turn: 3, step: 1, callId: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' });
+  session.append('tool/call', { turn: 4, step: 1, callId: 'c-trim', name: 'trim_context', arguments: '{"action":"trim","turn":1}' });
 
   // 0.3 has no registration-time predicate: visibility is a per-agent deny mask
   // (`agent.ctx.tools.restrict`) applied by `apply`. This file owns the write
   // path, so it only checks that both tools reached the real registry.
-  assert.equal(registered.length, 2, 'both tools must reach the real registry');
-  assert.deepEqual(registered.map((entry) => entry.def.name).sort(), ['delete_turn', 'trim_context']);
+  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
+  assert.deepEqual(registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context']);
   command({ action: 'set_tool', mode: 'direct' });
 
   const before = [...session.surface.nodes];
@@ -415,18 +465,18 @@ await test('a model trim written inside an open step still restores', async () =
 
   // The call this trim interrupted still settles, and the turn closes normally.
   session.append('tool/result', {
-    turn: 3, step: 1,
+    turn: 4, step: 1,
     message: {
       id: 'r-trim', role: 'tool', toolCallId: 'c-trim',
       content: [{ type: 'text', text: result.text }], source: { kind: 'tool', callId: 'c-trim' },
     },
   }, { surfaceOp: 'append' });
   session.append('assistant/message', {
-    turn: 3, step: 1, stream: [],
+    turn: 4, step: 1, stream: [],
     message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
   }, { surfaceOp: 'append' });
-  session.append('step/end', { turn: 3, step: 1 });
-  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+  session.append('step/end', { turn: 4, step: 1 });
+  session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
 
   const err = restoreError([...session.snapshotEvents()]);
   assert.equal(err, null, err);
@@ -437,7 +487,7 @@ await test('a model trim written inside an open step still restores', async () =
   assert.equal(summary.data.compactionId !== undefined, true);
   // The bracket owner is the turn that was open when the tool ran, not the one trimmed.
   const start = [...session.snapshotEvents()].find((e) => e.type === 'compaction/start');
-  assert.equal(start.data.turn, 3);
+  assert.equal(start.data.turn, 4);
 });
 
 await test('a model delete written inside an open step still restores', async () => {
@@ -445,22 +495,23 @@ await test('a model delete written inside an open step still restores', async ()
   // (question included), so the surface loses a `user/message` node while a
   // step is open. The restore path must still accept the bracket.
   const session = buildSession();
+  appendClosedTurn(session, 3);
   const { command, deleteTool, registered } = harness(session);
   assert.ok(deleteTool, 'the plugin must register the delete tool');
 
-  session.append('turn/start', { turn: 3 });
-  session.append('step/start', { turn: 3, step: 1 });
+  session.append('turn/start', { turn: 4 });
+  session.append('step/start', { turn: 4, step: 1 });
   session.append('assistant/message', {
-    turn: 3, step: 1, stream: [],
+    turn: 4, step: 1, stream: [],
     message: {
       id: asstId(), role: 'assistant',
       content: [{ type: 'tool-call', id: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' }],
       source: { kind: 'model', provider: 'p', model: 'm' },
     },
   }, { surfaceOp: 'append' });
-  session.append('tool/call', { turn: 3, step: 1, callId: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' });
+  session.append('tool/call', { turn: 4, step: 1, callId: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' });
 
-  assert.equal(registered.length, 2, 'both tools must reach the real registry');
+  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
   command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
 
   const before = [...session.surface.nodes];
@@ -473,18 +524,18 @@ await test('a model delete written inside an open step still restores', async ()
   assert.equal([...session.surface.nodes].length < before.length, true);
 
   session.append('tool/result', {
-    turn: 3, step: 1,
+    turn: 4, step: 1,
     message: {
       id: 'r-del', role: 'tool', toolCallId: 'c-del',
       content: [{ type: 'text', text: result.text }], source: { kind: 'tool', callId: 'c-del' },
     },
   }, { surfaceOp: 'append' });
   session.append('assistant/message', {
-    turn: 3, step: 1, stream: [],
+    turn: 4, step: 1, stream: [],
     message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
   }, { surfaceOp: 'append' });
-  session.append('step/end', { turn: 3, step: 1 });
-  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+  session.append('step/end', { turn: 4, step: 1 });
+  session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
 
   const err = restoreError([...session.snapshotEvents()]);
   assert.equal(err, null, err);
@@ -494,25 +545,83 @@ await test('a model delete written inside an open step still restores', async ()
   assert.equal(summary.data.trimmer.mode, 'remove');
 });
 
+await test('a model compress written inside an open step still restores', async () => {
+  const session = buildSession();
+  appendClosedTurn(session, 3);
+  const { command, compressTool, registered } = harness(session);
+  assert.ok(compressTool, 'the plugin must register the compress tool');
+
+  session.append('turn/start', { turn: 4 });
+  session.append('step/start', { turn: 4, step: 1 });
+  session.append('assistant/message', {
+    turn: 4, step: 1, stream: [],
+    message: {
+      id: asstId(), role: 'assistant',
+      content: [{ type: 'tool-call', id: 'c-compress', name: 'compress_turns', arguments: '{"action":"compress","from":1,"to":1,"summary":"short"}' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('tool/call', { turn: 4, step: 1, callId: 'c-compress', name: 'compress_turns', arguments: '{"action":"compress","from":1,"to":1,"summary":"short"}' });
+
+  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
+  command({ action: 'set_tool', tool: 'compress', mode: 'direct' });
+
+  const before = [...session.surface.nodes];
+  const result = await compressTool.def.execute({ action: 'compress', from: 1, to: 1, summary: 'short' }, {
+    agent: { session },
+    signal: new AbortController().signal,
+    callId: 'c-compress',
+  });
+  assert.match(result.text, /已将第 1 轮压缩为摘要/);
+  assert.equal([...session.surface.nodes].length < before.length, true, 'the range left the surface');
+
+  session.append('tool/result', {
+    turn: 4, step: 1,
+    message: {
+      id: 'r-compress', role: 'tool', toolCallId: 'c-compress',
+      content: [{ type: 'text', text: result.text }], source: { kind: 'tool', callId: 'c-compress' },
+    },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 4, step: 1, stream: [],
+    message: { id: asstId(), role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'p', model: 'm' } },
+  }, { surfaceOp: 'append' });
+  session.append('step/end', { turn: 4, step: 1 });
+  session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+
+  const err = restoreError([...session.snapshotEvents()]);
+  assert.equal(err, null, err);
+  const events = [...session.snapshotEvents()];
+  const summary = events.find((e) => e.type === 'compaction/summary');
+  assert.equal(summary.data.trimmer.mode, 'compress');
+  assert.equal(summary.data.trimmer.by, 'model');
+  assert.equal(summary.data.trimmer.label, 1);
+  assert.equal(summary.data.trimmer.labelEnd, 1);
+  const start = events.find((e) => e.type === 'compaction/start');
+  assert.equal(start.data.turn, 4);
+});
+
 await test('the model tool definition is registry-ready for the real tool service', () => {
   // `ToolsService.register` validates only `output`; `parameters` goes straight
   // to the wire. A definition shaped like the `defineTool` DSL (per-property
   // entries with `required: true`) would therefore be accepted and then sent as
   // a malformed schema — the model would see garbage. Check the real projectors.
   const session = buildSession();
-  const { tool, deleteTool } = harness(session);
+  const { tool, deleteTool, compressTool } = harness(session);
   assert.ok(tool, 'the plugin must register the model-facing tool');
   assert.ok(deleteTool, 'the plugin must register the delete tool');
+  assert.ok(compressTool, 'the plugin must register the compress tool');
   assert.equal(tool.def.parameters.type, 'object');
   assert.deepEqual(tool.def.parameters.required, ['action']);
   assert.deepEqual(tool.def.parameters.properties.action.enum, ['list', 'trim']);
   assert.deepEqual(deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
+  assert.deepEqual(compressTool.def.parameters.properties.action.enum, ['list', 'compress']);
 
   if (tools === null) {
     console.log('     (dsh-tools not found: skipped the registry projection check)');
     return;
   }
-  for (const def of [tool.def, deleteTool.def]) {
+  for (const def of [tool.def, deleteTool.def, compressTool.def]) {
     tools.assertSupportedJsonSchema(def.parameters);
     tools.assertSupportedJsonSchema(def.output.schema);
     const projected = tools.projectToolSchema(def, true);
@@ -521,6 +630,7 @@ await test('the model tool definition is registry-ready for the real tool servic
   }
   assert.equal(tool.def.name, 'trim_context');
   assert.equal(deleteTool.def.name, 'delete_turn');
+  assert.equal(compressTool.def.name, 'compress_turns');
 });
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
