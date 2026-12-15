@@ -1118,6 +1118,63 @@ await test('the settle rule recognises a landed compression and compressed rows 
   assert.equal(inert.canStripDurable, false);
 });
 
+await test('the panel parses x-y and sends a compression-suggestion request to the model', async () => {
+  const plugin = await loadClientPlugin();
+  const { parseTurnRange, compressionPrompt, sendPromptToModel } = plugin.__test;
+
+  assert.deepEqual(parseTurnRange('3-7'), { from: 3, to: 7 });
+  assert.deepEqual(parseTurnRange(' 2 '), { from: 2, to: 2 });
+  assert.ok(parseTurnRange('7-3').error, 'reversed range is refused');
+  assert.ok(parseTurnRange('abc').error, 'garbage is refused');
+  assert.ok(parseTurnRange('0-2').error, 'zero is refused');
+
+  const prompt = compressionPrompt(3, 7);
+  assert.match(prompt, /第 3–7 轮/);
+  assert.match(prompt, /不要调用 compress_turns 写入/);
+
+  const calls = [];
+  const session = {
+    async prompt(content, mode) {
+      calls.push({ content, mode });
+      return { ok: true };
+    },
+  };
+  const ctx = {
+    get(name) {
+      return name === 'sessions'
+        ? { binding: () => ({ session }) }
+        : undefined;
+    },
+  };
+  await sendPromptToModel(ctx, 's1', prompt);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].mode, 'queue');
+  assert.equal(calls[0].content[0].type, 'text');
+  assert.match(calls[0].content[0].text, /压缩建议/);
+
+  const used = [];
+  const fallbackSessions = {
+    async using(id, options, fn) {
+      used.push({ id, options });
+      return fn({ binding: { session } });
+    },
+  };
+  await sendPromptToModel(
+    { get: (name) => (name === 'sessions' ? fallbackSessions : undefined) },
+    's1',
+    'hello',
+  );
+  assert.equal(used[0].id, 's1');
+  assert.equal(used[0].options.source, 'gateway');
+
+  const badCtx = {
+    get: (name) => (name === 'sessions'
+      ? { binding: () => ({ session: { async prompt() { return { ok: false, error: { message: 'denied' } }; } } }) }
+      : undefined),
+  };
+  await assert.rejects(() => sendPromptToModel(badCtx, 's1', 'hello'), /denied/);
+});
+
 await test('the panel folds a stock checkpoint the same way the Host does', async () => {
   const plugin = await loadClientPlugin();
   const { session, run } = bench();

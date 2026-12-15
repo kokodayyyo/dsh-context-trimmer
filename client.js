@@ -54,6 +54,60 @@ window.__ModuleLoader__.load({
       return `第 ${from}–${to} 轮`;
     }
 
+    /** Parse the compact range the panel asks the user to type, e.g. `3-7`. */
+    function parseTurnRange(input) {
+      const text = String(input === undefined || input === null ? '' : input).trim();
+      const match = /^(\d+)\s*(?:[-–—~～至到,，]\s*(\d+))?$/.exec(text);
+      if (!match) return { error: '请输入轮次范围，例如 3-7' };
+      const from = Number(match[1]);
+      const to = match[2] === undefined ? from : Number(match[2]);
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < 1) {
+        return { error: '轮次必须是正整数' };
+      }
+      if (from > to) return { error: '起点轮次不能大于终点轮次' };
+      return { from, to };
+    }
+
+    /**
+     * The message the panel sends to the model.
+     *
+     * Deliberately a *suggestion* request: the panel does not write a
+     * compression itself, and the model must not silently replace a range.
+     */
+    function compressionPrompt(from, to) {
+      const range = turnRangeText(from, to);
+      return `请为当前对话${range}生成压缩建议：先核对这几轮的内容，再给出可直接使用的摘要`
+        + '（非空、不超过 4000 字，且必须明显短于原文），并说明压缩后会丢失哪些细节。'
+        + '只给建议，不要调用 compress_turns 写入，也不要修改会话。';
+    }
+
+    /**
+     * Enqueue one ordinary user message through the Client session service.
+     *
+     * `command()` runs slash commands; this is a real model prompt, so the
+     * model answers in the conversation and remains the author of the summary.
+     */
+    async function sendPromptToModel(ctx, sessionId, text) {
+      const sessions = ctx && typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+      if (!sessions) throw new Error('会话服务不可用');
+      const send = async (session) => {
+        if (!session || typeof session.prompt !== 'function') {
+          throw new Error('当前会话尚未打开，无法发送给模型');
+        }
+        const result = await session.prompt([{ type: 'text', text }], 'queue');
+        if (result && result.ok === false) {
+          const error = result.error || {};
+          throw new Error(error.message || error.code || '模型没有接受这条消息');
+        }
+      };
+      const binding = typeof sessions.binding === 'function' ? sessions.binding(sessionId) : undefined;
+      if (binding && binding.session) return send(binding.session);
+      if (typeof sessions.using === 'function') {
+        return sessions.using(sessionId, { source: 'gateway' }, (reference) => send(reference.binding.session));
+      }
+      throw new Error('当前会话尚未打开，无法发送给模型');
+    }
+
     /**
      * The success box an action deserves, or null while the surface still shows
      * the pre-action state.
@@ -1333,10 +1387,8 @@ window.__ModuleLoader__.load({
       // Only failures logged after this instant belong to the user's own click;
       // older rejections stay in the log and must not resurface as "just now".
       const [commandCutoff, setCommandCutoff] = React.useState(0);
-      const [rangeMode, setRangeMode] = React.useState(false);
-      const [rangeFromLabel, setRangeFromLabel] = React.useState(null);
-      const [rangeToLabel, setRangeToLabel] = React.useState(null);
-      const [rangeSummary, setRangeSummary] = React.useState('');
+      const [suggestMode, setSuggestMode] = React.useState(false);
+      const [rangeInput, setRangeInput] = React.useState('');
 
       const built = React.useMemo(
         () => buildTurns(winState.window && winState.window.entries),
@@ -1604,115 +1656,60 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function openRangeMode() {
-        setRangeMode(true);
-        setRangeFromLabel(null);
-        setRangeToLabel(null);
-        setRangeSummary('');
+      function openSuggestMode() {
+        setSuggestMode(true);
+        setRangeInput('');
         setFeedback(null);
       }
 
-      function closeRangeMode() {
-        setRangeMode(false);
-        setRangeFromLabel(null);
-        setRangeToLabel(null);
-        setRangeSummary('');
+      function closeSuggestMode() {
+        setSuggestMode(false);
+        setRangeInput('');
       }
 
       /**
-       * Send the panel's range compression.
+       * Ask the model for a summary suggestion.
        *
-       * The summary is typed by the user here; a model-written summary goes
-       * through the separate `compress_turns` tool and its own confirmation card.
+       * This only enqueues one user message through the Client session service;
+       * it never writes a compaction transaction itself. The model remains the
+       * author of the suggested summary and answers in the conversation.
        */
-      async function submitRangeCompress() {
-        const fromRow = rangeFromLabel === null ? null : turns.find((t) => t.label === rangeFromLabel);
-        const toRow = rangeToLabel === null ? null : turns.find((t) => t.label === rangeToLabel);
+      async function sendCompressionSuggestion() {
+        if (busy) return;
+        const parsed = parseTurnRange(rangeInput);
+        if (parsed.error) {
+          setFeedback({ kind: 'warn', text: parsed.error });
+          return;
+        }
+        const fromRow = turns.find((t) => t.label === parsed.from);
+        const toRow = turns.find((t) => t.label === parsed.to);
         if (!fromRow || !toRow) {
-          setFeedback({ kind: 'warn', text: '请先选择压缩的起点轮次和终点轮次。' });
+          setFeedback({ kind: 'warn', text: '找不到这个轮次范围，请刷新后重试。' });
           return;
         }
         if (fromRow.removed || fromRow.compressed || toRow.removed || toRow.compressed) {
-          setFeedback({ kind: 'warn', text: '不能选择已移除或已压缩的轮次作为端点。' });
+          setFeedback({ kind: 'warn', text: '起点或终点已经是移除/压缩后的占位行。' });
           return;
         }
-        let from = fromRow;
-        let to = toRow;
-        if (from.label > to.label) [from, to] = [to, from];
-        const range = turnRangeText(from.label, to.label);
-        const summary = rangeSummary.trim();
-        if (summary === '') {
-          setFeedback({ kind: 'warn', text: '请填写要写入上下文的摘要正文。' });
+        if (fromRow.running || toRow.running) {
+          setFeedback({ kind: 'warn', text: '这个范围包含进行中的轮次，等它结束后再请求压缩建议。' });
           return;
         }
-        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-          const yes = window.confirm(
-            `把${range}压缩为一段摘要？\n\n摘要：${summary}\n\n` +
-            '（只改变模型后续看到的内容；原始日志仍完整保留，可回看）',
-          );
-          if (!yes) return;
-        }
-        const payload = {
-          action: 'compress_turns',
-          from: from.label,
-          to: to.label,
-          summary,
-        };
-        if (typeof from.userSeq === 'number') payload.fromUserSeq = from.userSeq;
-        if (typeof to.userSeq === 'number') payload.toUserSeq = to.userSeq;
-        const line = '/trim_context ' + JSON.stringify(payload);
         setFeedback(null);
         setManual(null);
         setBusy(true);
-        const actionId = actionSeq.current + 1;
-        actionSeq.current = actionId;
-        pendingRef.current = {
-          id: actionId,
-          action: 'compress_turns',
-          label: from.label,
-          labelEnd: to.label,
-          fromLabel: from.label,
-          toLabel: to.label,
-          fromUserSeq: typeof from.userSeq === 'number' ? from.userSeq : null,
-          toUserSeq: typeof to.userSeq === 'number' ? to.userSeq : null,
-        };
-        setCommandCutoff(Date.now());
         try {
-          const res = await run(line);
-          if (res && res.matched === false) {
-            pendingRef.current = null;
-            setFeedback({
-              kind: 'err',
-              text: 'Host 没有注册 /trim_context 命令（matched: false）。插件是否已加载？',
-            });
-            return;
-          }
-          setTick((x) => x + 1);
-          closeRangeMode();
+          await sendPromptToModel(ctx, sessionId, compressionPrompt(parsed.from, parsed.to));
+          closeSuggestMode();
+          setFeedback({
+            kind: 'ok',
+            text: `已把${turnRangeText(parsed.from, parsed.to)}的压缩建议请求发送给模型；`
+              + '模型会在对话里回复摘要建议，不会自动写入。',
+          });
         } catch (err) {
-          pendingRef.current = null;
-          setManual({ line, reason: '执行失败：' + errText(err) + '\n可在输入框直接发送下面这行命令：' });
+          setFeedback({ kind: 'err', text: '发送失败：' + errText(err) });
         } finally {
           setBusy(false);
-        }
-
-        if (typeof setTimeout === 'function') {
-          setTimeout(() => {
-            const p = pendingRef.current;
-            if (!p || p.id !== actionId) return;
-            const settled = settledFeedback(p, turnsRef.current);
-            pendingRef.current = null;
-            if (settled) {
-              setFeedback(settled);
-              return;
-            }
-            setFeedback({
-              kind: 'warn',
-              text:
-                `命令已发送，但${turnRangeText(p.fromLabel, p.toLabel)}的上下文表面没有变化。` +
-                '如果下方出现了 Host 的拒绝原因，那是本次操作的失败说明。',
-            });
-          }, 1800);
         }
       }
 
@@ -1802,26 +1799,6 @@ window.__ModuleLoader__.load({
               ? h('div', { style: S.note }, '不可清除：' + (t.stripReason || '宿主拒绝'))
               : null,
             h('div', { style: { display: 'flex', gap: '6px', justifyContent: 'flex-end', flexWrap: 'wrap' } },
-              rangeMode
-                ? h('button', {
-                  key: 'range-from',
-                  type: 'button',
-                  style: S.btn,
-                  disabled: blocked,
-                  title: t.running ? '这一轮还在进行中，结束后才能压缩' : '把这一轮设为压缩起点',
-                    onClick: () => setRangeFromLabel(t.label),
-                  }, rangeFromLabel === t.label ? '起点 ✓' : '选为起点')
-                : null,
-              rangeMode
-                ? h('button', {
-                  key: 'range-to',
-                  type: 'button',
-                  style: S.btn,
-                  disabled: blocked,
-                  title: t.running ? '这一轮还在进行中，结束后才能压缩' : '把这一轮设为压缩终点',
-                    onClick: () => setRangeToLabel(t.label),
-                  }, rangeToLabel === t.label ? '终点 ✓' : '选为终点')
-                : null,
               showsTrim
                 ? h('button', {
                     key: 'trim',
@@ -1934,9 +1911,9 @@ window.__ModuleLoader__.load({
             type: 'button',
             style: { ...S.btn, marginLeft: '4px' },
             disabled: busy || turns.length === 0,
-            title: '选择起止轮次并填写摘要，把这段对话压缩成一条摘要',
-            onClick: () => (rangeMode ? closeRangeMode() : openRangeMode()),
-          }, rangeMode ? '取消压缩范围' : '压缩范围'),
+            title: '输入轮次范围，让模型给出压缩摘要建议（不会自动写入）',
+            onClick: () => (suggestMode ? closeSuggestMode() : openSuggestMode()),
+          }, suggestMode ? '取消压缩建议' : '压缩建议…'),
           h('button', {
             type: 'button',
             style: { ...S.btn, marginLeft: '4px' },
@@ -1981,7 +1958,7 @@ window.__ModuleLoader__.load({
               h('div', { style: S.err }, manual.reason),
               h('div', { style: S.code }, manual.line))
           : null,
-        rangeMode
+        suggestMode
           ? h('div', {
               style: {
                 display: 'flex',
@@ -1993,46 +1970,42 @@ window.__ModuleLoader__.load({
               },
             },
               h('div', { style: S.note },
-                '压缩范围：' +
-                  (rangeFromLabel === null ? '起点未选' : `起点第 ${rangeFromLabel} 轮`) +
-                  ' · ' +
-                  (rangeToLabel === null ? '终点未选' : `终点第 ${rangeToLabel} 轮`) +
-                  '（在下方轮次卡片上点「选为起点 / 选为终点」）'),
-              h('textarea', {
-                value: rangeSummary,
-                rows: 3,
-                placeholder: '输入要写入上下文的摘要正文（非空、不超过 4000 字，且替换后必须短于原文）',
-                style: {
-                  width: '100%',
-                  boxSizing: 'border-box',
-                  resize: 'vertical',
-                  padding: '6px 8px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--dsw-alias-border-subtle, #cbd5e1)',
-                  background: 'transparent',
-                  color: 'inherit',
-                  fontFamily: 'inherit',
-                  fontSize: '12px',
-                },
-                onChange: (event) => setRangeSummary(event && event.target ? event.target.value : ''),
-              }),
-              h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+                '输入要压缩的轮次范围，例如 3-7。发送后模型会在对话里给出摘要建议，不会自动写入。'),
+              h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                h('input', {
+                  type: 'text',
+                  value: rangeInput,
+                  'aria-label': '压缩轮次范围',
+                  placeholder: '例如 3-7',
+                  style: {
+                    width: '120px',
+                    boxSizing: 'border-box',
+                    padding: '6px 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--dsw-alias-border-subtle, #cbd5e1)',
+                    background: 'transparent',
+                    color: 'inherit',
+                    fontFamily: 'inherit',
+                    fontSize: '12px',
+                  },
+                  onChange: (event) => setRangeInput(event && event.target ? event.target.value : ''),
+                  onKeyDown: (event) => {
+                    if (event && event.key === 'Enter') sendCompressionSuggestion();
+                  },
+                }),
+                h('button', {
+                  type: 'button',
+                  style: S.btn,
+                  disabled: busy || rangeInput.trim() === '',
+                  title: '把这条建议请求发送给模型',
+                  onClick: () => sendCompressionSuggestion(),
+                }, '发送给模型'),
                 h('button', {
                   type: 'button',
                   style: S.btn,
                   disabled: busy,
-                  onClick: () => closeRangeMode(),
+                  onClick: () => closeSuggestMode(),
                 }, '取消'),
-                h('button', {
-                  type: 'button',
-                  style: S.btn,
-                  disabled: busy
-                    || rangeFromLabel === null
-                    || rangeToLabel === null
-                    || rangeSummary.trim() === '',
-                  title: '把所选轮次替换成这段摘要',
-                  onClick: () => submitRangeCompress(),
-                }, '确认压缩'),
               ),
             )
           : null,
@@ -2307,7 +2280,9 @@ window.__ModuleLoader__.load({
     // own surface fold and its action-settling rule against the Host's answers.
     // Never enabled by the runtime.
     if (typeof window !== 'undefined' && window.__CONTEXT_TRIMMER_TEST__ === true) {
-      plugin.__test = { buildTurns, settledFeedback, rowActions };
+      plugin.__test = {
+        buildTurns, settledFeedback, rowActions, parseTurnRange, compressionPrompt, sendPromptToModel,
+      };
     }
     return plugin;
   },
