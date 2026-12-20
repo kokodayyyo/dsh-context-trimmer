@@ -34,7 +34,7 @@
 | `index.js` | Host 入口：注册 `/trim_context`，写 surface 压缩事务，并接线便签工具/命令 |
 | `notes/*.js` | 便签 Host：Markdown 存储、frontmatter、会话选中 projection、运行时注入、HTTP API、写便签逻辑 |
 | `frontend/client.js` | Web 入口：右侧栏修剪器、输入框按钮、降级面板、命令卡；加载便签 chunk |
-| `frontend/client.notes.js` | Web 独立便签模块：全局便签页（含文件夹/垃圾桶）、会话注入选择区、模型便签开关 |
+| `frontend/client.notes*.js` | Web 便签 chunk 族：根入口只接线；样式、API/纯函数、共享控件、`useNotesWorkspace` 数据层、卡片、模态弹窗、页面、会话注入区分别独立成同目录 chunk（详见「开发」） |
 | `cordis.patch.yml` | 启动时把插件插入插件树（`dsh.bundle.patch`） |
 | `locale/zh.json`、`locale/en.json` | 插件元数据 |
 
@@ -363,15 +363,23 @@ notes/markdown.js         Markdown frontmatter 解析/序列化
 notes/store.js            便签文件夹、缓存/监听、垃圾桶、原子写
 notes/selection.js        会话选中日志解析、session projection、fallback 扫描
 notes/host.js             HTTP API、运行时注入、projection/路由接线
-frontend/client.js        Web 入口：右侧栏修剪器、slot 注册、加载便签 chunk
-frontend/client.notes.js  Web 独立便签模块：全局便签页、垃圾桶、会话注入区
-test-synthetic.mjs        合成会话 + notes/selection/tool + loader 测试
-test-real.mjs             真实 DSH 模块/真实 Session 回归
-cordis.patch.yml          插件插入补丁
-locale/*.json             元数据
+frontend/client.js                修剪器 Web 入口；deps 只有便签入口 chunk
+frontend/client.notes.js          便签入口/接线（87 行）：chunk 依赖表 + slot 注册 + 测试导出
+frontend/client.notes.styles.js   作用域化 Memoir CSS + 注入区 CSS（只保留实际用到的参考稿样式）
+frontend/client.notes.shared.js   API 客户端、调色板/类型常量、时间与 Markdown/清单/代码纯函数
+frontend/client.notes.ui.js       图标、状态标签、搜索高亮、待办↔已完成滑动胶囊
+frontend/client.notes.data.js     useNotesWorkspace：文件夹/便签状态、串行自动保存、归档/搜索/弹窗动作
+frontend/client.notes.cards.js    便签板卡片、垃圾桶卡片
+frontend/client.notes.modals.js   主题色编辑弹窗、文件夹设置弹窗、彻底删除确认弹窗
+frontend/client.notes.page.js     页面装配：顶栏/全局搜索/便签板/归档侧栏/模态层
+frontend/client.notes.inject.js   会话右侧栏的便签注入选择器 + 模型写便签开关
+test-synthetic.mjs                合成会话 + notes/selection/tool + 多 chunk loader 测试
+test-real.mjs                     真实 DSH 模块/真实 Session 回归
+cordis.patch.yml                  插件插入补丁
+locale/*.json                     元数据
 ```
 
-前端已拆到独立 `frontend/`：`frontend/client.js` 是 DSH client 入口（`dsh.client` 指向它），`frontend/client.notes.js` 是同目录的包内 chunk（入口 `deps: ['./client.notes.js']`），便签 UI 不混入修剪器源码。便签 Host 逻辑在 `notes/`，`index.js` 只保留命令/工具掩码接线。运行时依赖为 `js-yaml`、`zod`。
+便签 UI 不混入修剪器源码，也拆成了多个包内 chunk（DSH 0.3 的 `deps: ['./client.<name>.js']` + `chunk:'client.<name>.js'`，入口只做接线）。依赖是单向的：`shared` → `ui/data/cards/modals` → `page`；`styles` 只被 `page/inject` 读取；没有循环依赖。`styles` 已去掉参考稿里仅供原型展示的 View B/C 选择器和运行时 CSS 解析器。便签 Host 逻辑在 `notes/`，`index.js` 只保留命令/工具掩码接线。运行时依赖为 `js-yaml`、`zod`。
 
 ### 测试
 
@@ -437,6 +445,6 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - 注入的便签是 DSH 运行时上下文的 user 快照（`<system-reminder>`），不是 system prompt section；用「清持久注入」清掉后，下一次模型组装仍会重新生成（符合强制注入）。
 - 便签选择集合存会话日志、按会话独立；fork 继承，但模型写便签的三档开关不继承。外部编辑器修改 Markdown 时请保留 `dsh_note: 1` 和合法 frontmatter。
 - `systemPrompt.context` 回调是同步的，Host 从内存缓存读取便签；文件夹扫描与文件写入异步串行化。
-- 前端便签页在独立 `frontend/client.notes.js` chunk；Host 便签代码在 `notes/`。当前 Client 入口 `frontend/client.js` 与便签 chunk 均通过包内 `exports`/`deps` 加载（不是打包器产物）；参考稿 CSS 内嵌在 chunk 中并作用域限定到 `.ctr-notes-root`。
+- 便签前端拆为 `frontend/client.notes*.js` 多个包内 chunk（根入口只接线；样式、数据层、卡片、模态弹窗、页面、注入区、共享层各自独立），Host 便签代码在 `notes/`。当前 Client 入口 `frontend/client.js` 与便签 chunk 均通过包内 `exports`/`deps` 加载（不是打包器产物）；参考稿 CSS 在独立的 `client.notes.styles.js` 中并作用域限定到 `.ctr-notes-root`。
 - 便签卡**不支持拖拽移动、旋转或自定义坐标**（按固定响应式网格排列）；状态胶囊的点击/左右拖动、弹窗自动保存、归档侧栏和全局搜索等参考稿交互均已实现。代码便签的说明+代码存放在同一份 Markdown 正文（说明 + 围栏代码块），不另建 JSON 字段。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。

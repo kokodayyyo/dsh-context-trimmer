@@ -28,7 +28,7 @@
 | `notes/selection.js` | 会话 `set_notes` 命令解析、`sessionProjections` 定义、fallback 完整日志增量扫描 |
 | `notes/host.js` | 可选服务接线：会话投影、`systemPrompt.context`、`connection.fetch.register` HTTP API；供 `index.js` 调用的 facade |
 | `frontend/client.js` | Web 入口：右侧栏面板、输入框按钮、降级面板、三档开关、压缩建议输入框、确认卡片接入；`deps` 声明并加载 notes chunk |
-| `frontend/client.notes.js` | Web 独立 chunk：全局便签页、文件夹选择、固定便签网格、编辑弹窗、垃圾桶、会话注入选择区、第四个开关 |
+| `frontend/client.notes*.js` | Web 便签模块族（均为包内 chunk）：`client.notes.js` 只做接线；`styles` 为作用域化 CSS；`shared` 为 API/纯函数；`ui` 为图标/标签/状态胶囊；`data` 为 `useNotesWorkspace` 状态与保存队列；`cards`/`modals`/`page`/`inject` 分别负责卡片、模态弹窗、页面装配与会话注入区。新增/删除 chunk 时必须同步入口的 `deps`、各 chunk 的 `deps` 以及 `test-synthetic.mjs` 的 loader 断言 |
 | `cordis.patch.yml` | 把插件插入 DSH 插件树；必须位于仓库根目录 |
 | `package.json` | bundle/client 声明、exports、`files`、版本、`engines.dsh`、运行时依赖（`js-yaml`、`zod`） |
 | `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量、便签存储/选中/fork/写工具/chunk 交接测试；自带恢复规则复刻 |
@@ -116,7 +116,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - **便签 Markdown 是唯一内容事实源**：不要新增便签 JSON 数据库；全局 `state.json` 只保存文件夹等设置。软删除/恢复只改 frontmatter 的 `trashed`/`trashedAt`，彻底删除才 `unlink` 对应 `.md`；只处理带 `dsh_note: 1` 的受管文件。
 - **便签选中按会话独立、fork 继承**：选中通过 `set_notes` 写入 `command/run`，projection/fallback 读取完整日志（包含继承前缀）；模型写便签开关用 `ownEvents()`，不继承。写工具只有新建/更新，没有删除/恢复/彻底删除动作，也不能修改选中或文件夹。
 - **便签运行时上下文必须同步**：`systemPrompt.context` 的 `text` 只能读内存缓存；文件 IO 走异步串行队列与 watcher/refresh。使用 `required: true` + `interpolate: false`，避免便签里的 `{{…}}` 被当作提示词变量。
-- **便签前端独立 chunk**：全局便签页面、编辑弹窗、垃圾桶、会话注入选择区都在 `frontend/client.notes.js`；修剪器入口只在 `apply` 里调用 `registerNotesUi` 并挂 `NotesInjectSection`，不要把便签 UI 写回 `frontend/client.js`。
+- **便签前端模块化 chunk 族**：修剪器入口 `frontend/client.js` 只 `require('./client.notes.js')` 并挂 `registerNotesUi` / `NotesInjectSection`；便签根 chunk `frontend/client.notes.js` 只保留依赖表、`NotesIcon` 与 slot 注册。样式在 `client.notes.styles.js`（不要重新把 CSS 塞回逻辑文件或恢复运行时 scoping 解析器）；状态/IO 在 `client.notes.data.js`；渲染在 `cards/modals/page/inject`；公共纯函数在 `shared`、共享控件在 `ui`。所有 chunk 必须以 `client.notes.<name>.js` 命名、同目录放置、注册 `chunk:'client.notes.<name>.js'` 并在 `deps` 中声明直接依赖；DSH 只允许 `./client.<name>.js` 形式的包内依赖。
 
 ## 5. 更新插件版本
 

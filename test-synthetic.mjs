@@ -416,7 +416,6 @@ function pairingProblems(session) {
 
 const HOST = new URL('./index.js', import.meta.url).href;
 const CLIENT = new URL('./frontend/client.js', import.meta.url).href;
-const NOTES_CLIENT = new URL('./frontend/client.notes.js', import.meta.url).href;
 const mod = await import(HOST);
 
 /**
@@ -1008,10 +1007,17 @@ let clientPlugin = null;
 /** Load the panel bundle once and build its plugin object. */
 async function loadClientPlugin() {
   if (clientPlugin) return clientPlugin;
-  const registrations = [];
+  const ENTRY_KEY = 'entry:@local/dsh-context-trimmer';
+  const registrations = new Map();
   globalThis.window = {
     __CONTEXT_TRIMMER_TEST__: true,
-    __ModuleLoader__: { load(def) { registrations.push(def); } },
+    __ModuleLoader__: {
+      load(def) {
+        const key = def.chunk === undefined ? `entry:${def.id}` : def.chunk;
+        assert.equal(registrations.has(key), false, `duplicate client factory registration: ${key}`);
+        registrations.set(key, def);
+      },
+    },
   };
   const React = {
     createElement: (...args) => ({ args }),
@@ -1024,25 +1030,59 @@ async function loadClientPlugin() {
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   };
   await import(CLIENT);
-  const main = registrations.find((reg) => reg.id === '@local/dsh-context-trimmer' && reg.chunk === undefined);
+  const main = registrations.get(ENTRY_KEY);
   assert.ok(main, 'frontend/client.js must register the entry module with the module loader');
   assert.equal(main.id, '@local/dsh-context-trimmer');
   assert.deepEqual(main.deps, ['./client.notes.js'], 'the entry must declare its package-local notes chunk');
-  // The real browser module system fetches registered chunks from the package
-  // route. The offline bench loads the real chunk file to mirror that handoff.
-  await import(NOTES_CLIENT);
-  const chunk = registrations.find((reg) => reg.id === '@local/dsh-context-trimmer' && reg.chunk === 'client.notes.js');
-  assert.ok(chunk, 'frontend/client.notes.js must register itself as the notes chunk');
-  const notesExports = chunk.factory((name) => {
-    if (name === 'react') return React;
-    throw new Error('unexpected chunk require: ' + name);
-  });
+
+  // Mirror DSH 0.3 ClientModuleSystem: deps are `./client.<name>.js`; every
+  // chunk file sits beside the entry and registers `{ id, chunk, deps, factory }`.
+  // Arrival loads declared deps transitively before materializing a factory.
+  const frontendDir = new URL('./frontend/', import.meta.url);
+  const arrived = new Set();
+  async function arriveChunk(fileName) {
+    if (arrived.has(fileName)) return;
+    assert.match(fileName, /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/, `invalid package-local chunk ${fileName}`);
+    assert.notEqual(fileName, 'client.node.js');
+    assert.equal(fileName.startsWith('client.node.'), false);
+    if (!registrations.has(fileName)) await import(new URL(fileName, frontendDir).href);
+    const reg = registrations.get(fileName);
+    assert.ok(reg, `${fileName} must register itself through __ModuleLoader__.load`);
+    assert.equal(reg.id, '@local/dsh-context-trimmer');
+    for (const dep of reg.deps || []) {
+      assert.match(dep, /^\.\/client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/, `chunk ${fileName} has invalid dep ${dep}`);
+      await arriveChunk(dep.slice(2));
+    }
+    arrived.add(fileName);
+  }
+  for (const dep of main.deps) await arriveChunk(dep.slice(2));
+  assert.ok(arrived.has('client.notes.js'));
+  for (const name of ['client.notes.styles.js', 'client.notes.shared.js', 'client.notes.ui.js', 'client.notes.data.js', 'client.notes.cards.js', 'client.notes.modals.js', 'client.notes.page.js', 'client.notes.inject.js']) {
+    assert.equal(arrived.has(name), true, `${name} must be reachable from the notes chunk dependency graph`);
+  }
+
+  const materialized = new Map();
+  function materialize(fileName) {
+    if (materialized.has(fileName)) return materialized.get(fileName);
+    const reg = registrations.get(fileName);
+    assert.ok(reg, `missing registered factory for ${fileName}`);
+    const requireChunk = (name) => {
+      if (name === 'react') return React;
+      if (name.startsWith('./')) return materialize(name.slice(2));
+      throw new Error(`unexpected chunk require: ${name}`);
+    };
+    const exports = reg.factory(requireChunk);
+    materialized.set(fileName, exports);
+    return exports;
+  }
+  const notesExports = materialize('client.notes.js');
   clientPlugin = main.factory((name) => {
     if (name === 'react') return React;
     if (name === './client.notes.js') return notesExports;
     throw new Error('unexpected require: ' + name);
   });
   clientPlugin.__notes = notesExports;
+  clientPlugin.__chunkFiles = [...arrived].sort();
   return clientPlugin;
 }
 
@@ -3263,6 +3303,14 @@ await test('notes: client helpers and chunk handoff load through the independent
   const plugin = await loadClientPlugin();
   const helpers = plugin.__notes && plugin.__notes.__test;
   assert.ok(helpers, 'the notes chunk must expose its test helpers');
+  assert.deepEqual(plugin.__chunkFiles, [
+    'client.notes.cards.js', 'client.notes.data.js', 'client.notes.inject.js', 'client.notes.js',
+    'client.notes.modals.js', 'client.notes.page.js', 'client.notes.shared.js', 'client.notes.styles.js', 'client.notes.ui.js',
+  ], 'all notes chunks must register and be reachable through the entry dependency graph');
+  assert.deepEqual(helpers.parseTasks('- [x] 完成\n普通行\n- [ ] 未完成'), [{ done: true, text: '完成' }, { done: false, text: '普通行' }, { done: false, text: '未完成' }]);
+  const code = helpers.parseCodeBody('顶栏说明：\n```css\nbackdrop-filter: blur(22px);\n```');
+  assert.deepEqual(code, { intro: '顶栏说明：', code: 'backdrop-filter: blur(22px);' });
+  assert.deepEqual(helpers.parseCodeBody('plain();'), { intro: '', code: 'plain();' });
   assert.deepEqual(helpers.parseTagsText('#设计, 开发  设计\n#上线'), ['设计', '开发', '上线']);
   assert.deepEqual(helpers.checklistToMarkdown([{ done: false, text: '写方案' }, { done: true, text: '补测试' }]), '- [ ] 写方案\n- [x] 补测试');
   const items = helpers.parseChecklistItems('- [x] 完成\n普通行\n- [ ] 未完成');
