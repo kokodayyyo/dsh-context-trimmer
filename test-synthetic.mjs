@@ -3288,4 +3288,6 @@ try {
 /* ---------------------------------------------------------------- summary */
 const failed = results.filter((ok) => !ok).length;
 process.stdout.write(`\n${results.length - failed}/${results.length} passed\n`);
-if (failed > 0) process.exit(1);
+// Notes watchers/timers are unref'd where possible, but Windows can keep a
+// directory handle alive briefly; make the test runner exit deterministically.
+process.exit(failed > 0 ? 1 : 0);

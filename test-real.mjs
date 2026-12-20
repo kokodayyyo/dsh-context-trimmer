@@ -736,4 +736,4 @@ try {
 } catch { /* Windows may briefly hold a file from a watcher */ }
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
-if (results.some((ok) => !ok)) process.exit(1);
+process.exit(results.some((ok) => !ok) ? 1 : 0);
