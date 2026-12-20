@@ -15,6 +15,15 @@
  * Run: node test-synthetic.mjs
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Never let synthetic benches read or write the real DSH home. Individual notes
+// tests may point DSH_HOME at a fresh subdirectory before calling apply().
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ctr-synthetic-'));
+const DEFAULT_TEST_HOME = path.join(TEST_ROOT, 'home');
+process.env.DSH_HOME = DEFAULT_TEST_HOME;
 
 const SURFACE_TYPES = new Set([
   'system/message',
@@ -406,7 +415,8 @@ function pairingProblems(session) {
 }
 
 const HOST = new URL('./index.js', import.meta.url).href;
-const CLIENT = new URL('./client.js', import.meta.url).href;
+const CLIENT = new URL('./frontend/client.js', import.meta.url).href;
+const NOTES_CLIENT = new URL('./frontend/client.notes.js', import.meta.url).href;
 const mod = await import(HOST);
 
 /**
@@ -426,7 +436,7 @@ const INJECT = (deps, cb) => {
 };
 
 function bench(opts = {}) {
-  const session = new FakeSession(buildConversation(opts));
+  const session = opts.session || new FakeSession(buildConversation(opts));
   let handler = null;
   /** Every tool registration `apply` made, so tests can drive it directly. */
   const registered = [];
@@ -461,6 +471,14 @@ function bench(opts = {}) {
   };
   /** Handlers `apply` registered on the plugin context: name -> { fn, options }. */
   const handlers = new Map();
+  /** Notes services captured from optional `ctx.inject` callbacks. */
+  const routes = new Map();
+  const promptContexts = [];
+  const injectedPending = [];
+  const makeScope = (extra) => ({
+    ...extra,
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+  });
   const ctx = {
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     sessions: { get: () => session },
@@ -469,11 +487,54 @@ function bench(opts = {}) {
       return () => { handlers.delete(name); };
     },
     inject: (deps, cb) => {
-      if (!Array.isArray(deps) || !deps.includes('tools')) return;
-      cb({
-        tools: { register },
-        effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
-      });
+      if (!Array.isArray(deps)) return;
+      try {
+        if (deps.includes('tools')) cb(makeScope({ tools: { register } }));
+        if (deps.includes('connection')) {
+          cb(makeScope({
+            connection: {
+              fetch: {
+                register: (definition) => {
+                  routes.set(definition.path, definition);
+                  return () => { routes.delete(definition.path); };
+                },
+              },
+            },
+          }));
+        }
+        if (deps.includes('systemPrompt')) {
+          cb(makeScope({
+            systemPrompt: {
+              context: (definition) => {
+                promptContexts.push(definition);
+                return () => {
+                  const index = promptContexts.indexOf(definition);
+                  if (index !== -1) promptContexts.splice(index, 1);
+                };
+              },
+            },
+          }));
+        }
+        if (deps.includes('sessionProjections') && opts.withProjection !== false) {
+          injectedPending.push((async () => {
+            await cb(makeScope({
+              sessionProjections: {
+                register: (definition) => Promise.resolve({
+                  stateOf: (subject) => {
+                    let state = definition.init(subject.header || {}, subject.inherited || 0);
+                    const events = typeof subject.snapshotEvents === 'function' ? subject.snapshotEvents(0) : [];
+                    for (const ev of events) state = definition.apply(state, ev);
+                    return definition.stateSchema ? definition.stateSchema.parse(state) : state;
+                  },
+                  dispose: async () => {},
+                }),
+              },
+            }));
+          })());
+        }
+      } catch (error) {
+        injectedPending.push(Promise.reject(error));
+      }
     },
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     get: (name) => {
@@ -522,9 +583,11 @@ function bench(opts = {}) {
   };
   return {
     session, run, command, dump, row, act, registered, agent, masks, lifted, handlers, emit,
+    routes, promptContexts, readyServices: async () => { await Promise.allSettled(injectedPending); },
     tool: registered.find((entry) => entry.def.name === 'trim_context'),
     deleteTool: registered.find((entry) => entry.def.name === 'delete_turn'),
     compressTool: registered.find((entry) => entry.def.name === 'compress_turns'),
+    noteTool: registered.find((entry) => entry.def.name === 'write_note'),
   };
 }
 
@@ -945,16 +1008,14 @@ let clientPlugin = null;
 /** Load the panel bundle once and build its plugin object. */
 async function loadClientPlugin() {
   if (clientPlugin) return clientPlugin;
-  let captured = null;
+  const registrations = [];
   globalThis.window = {
     __CONTEXT_TRIMMER_TEST__: true,
-    __ModuleLoader__: { load(def) { captured = def; } },
+    __ModuleLoader__: { load(def) { registrations.push(def); } },
   };
-  await import(CLIENT);
-  assert.ok(captured, 'client.js must register itself with the module loader');
-  assert.equal(captured.id, '@local/dsh-context-trimmer');
   const React = {
     createElement: (...args) => ({ args }),
+    Fragment: 'Fragment',
     useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
     useEffect: () => {},
     useMemo: (fn) => fn(),
@@ -962,10 +1023,26 @@ async function loadClientPlugin() {
     useRef: (value) => ({ current: value }),
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   };
-  clientPlugin = captured.factory((name) => {
+  await import(CLIENT);
+  const main = registrations.find((reg) => reg.id === '@local/dsh-context-trimmer' && reg.chunk === undefined);
+  assert.ok(main, 'frontend/client.js must register the entry module with the module loader');
+  assert.equal(main.id, '@local/dsh-context-trimmer');
+  assert.deepEqual(main.deps, ['./client.notes.js'], 'the entry must declare its package-local notes chunk');
+  // The real browser module system fetches registered chunks from the package
+  // route. The offline bench loads the real chunk file to mirror that handoff.
+  await import(NOTES_CLIENT);
+  const chunk = registrations.find((reg) => reg.id === '@local/dsh-context-trimmer' && reg.chunk === 'client.notes.js');
+  assert.ok(chunk, 'frontend/client.notes.js must register itself as the notes chunk');
+  const notesExports = chunk.factory((name) => {
     if (name === 'react') return React;
+    throw new Error('unexpected chunk require: ' + name);
+  });
+  clientPlugin = main.factory((name) => {
+    if (name === 'react') return React;
+    if (name === './client.notes.js') return notesExports;
     throw new Error('unexpected require: ' + name);
   });
+  clientPlugin.__notes = notesExports;
   return clientPlugin;
 }
 
@@ -988,6 +1065,10 @@ await test('the client half loads, declares its services and registers its slots
   assert.equal(typeof cleanup, 'function');
   assert.ok(registered.includes('conversation.input.right'));
   assert.ok(registered.includes('conversation.composer.dock'));
+  assert.ok(registered.includes('sidebar.panellist'), 'the notes chunk registers its own global sidebar entry');
+  assert.ok(registered.includes('main'), 'the notes chunk registers its own main page');
+  assert.equal(typeof plugin.__notes.registerNotesUi, 'function');
+  assert.equal(typeof plugin.__notes.NotesInjectSection, 'function');
   cleanup();
 });
 
@@ -1944,12 +2025,12 @@ await test('the model tools are registered the 0.3 way, and hidden by a per-agen
   const b = bench();
   // `register(tool)` takes ONE argument in 0.3; a second one is silently ignored,
   // so a `when` in it would be dead code that looks alive.
-  assert.equal(b.registered.length, 3);
+  assert.equal(b.registered.length, 4);
   for (const entry of b.registered) {
     assert.deepEqual(Object.keys(entry), ['def'], 'register must receive only the definition');
     assert.equal(typeof entry.def.execute, 'function');
   }
-  assert.deepEqual(b.registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context']);
+  assert.deepEqual(b.registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context', 'write_note']);
 
   // Registry-ready shape: raw JSON Schema at the root, not the defineTool DSL.
   const trim = b.tool.def;
@@ -1959,19 +2040,19 @@ await test('the model tools are registered the 0.3 way, and hidden by a per-agen
 
   // Off is expressed as a deny mask on the agent's scope, which is what removes
   // the tool from that agent's step schema.
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns', 'write_note'] }]);
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
-  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'enabling trim must not uncover delete');
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns', 'write_note'] }], 'enabling trim must not uncover delete');
 
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'compress keeps its own switch off');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns', 'write_note'] }], 'compress keeps its own switch off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns'] }], 'the delete grant must survive a trim change');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns', 'write_note'] }], 'the delete grant must survive a trim change');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
-  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'the last set_tool wins for trim only');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns', 'write_note'] }], 'the last set_tool wins for trim only');
 });
 
 await test('the mask wiring listens globally and covers the agent lifecycle', () => {
@@ -2004,7 +2085,7 @@ await test('the mask wiring listens globally and covers the agent lifecycle', ()
     },
   };
   b.emit('agent/created', { agent: fresh });
-  assert.deepEqual(active, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }], 'a new agent is masked on creation');
+  assert.deepEqual(active, [{ deny: ['trim_context', 'delete_turn', 'compress_turns', 'write_note'] }], 'a new agent is masked on creation');
 
   b.emit('agent/created', { agent: fresh });
   assert.equal(active.length, 1, 'a repeated creation replaces the mask instead of stacking it');
@@ -2058,9 +2139,9 @@ await test('a fork does not inherit the switch from the session it copied', () =
   );
 
   // The parent granted trim only: delete stays denied there.
-  assert.deepEqual(masksFor(parent), [{ deny: ['delete_turn', 'compress_turns'] }]);
+  assert.deepEqual(masksFor(parent), [{ deny: ['delete_turn', 'compress_turns', 'write_note'] }]);
   // The fork granted nothing: every tool stays denied.
-  assert.deepEqual(masksFor(forked), [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
+  assert.deepEqual(masksFor(forked), [{ deny: ['trim_context', 'delete_turn', 'compress_turns', 'write_note'] }]);
 });
 
 await test('the tool refuses to run once the switch is off', async () => {
@@ -2309,16 +2390,16 @@ await test('the delete tool is a separate tool, hidden until its OWN switch is o
   assert.equal(b.deleteTool.def.name, 'delete_turn');
   assert.deepEqual(b.deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
 
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }], 'all three start off');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns', 'write_note'] }], 'all three start off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'ask' });
-  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'the trim switch must not enable delete');
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns', 'write_note'] }], 'the trim switch must not enable delete');
 
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }], 'delete on still leaves compress off');
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns', 'write_note'] }], 'delete on still leaves compress off');
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'off' });
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns'] }], 'the delete switch must not depend on trim');
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'compress_turns', 'write_note'] }], 'the delete switch must not depend on trim');
 });
 
 await test('a legacy {enabled:true} grants trim only, never delete', async () => {
@@ -2345,7 +2426,7 @@ await test('the delete tool refuses to run once its switch is off', async () => 
   // A trim grant must not open the delete tool's execute path either.
   const other = bench();
   other.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
-  assert.deepEqual(other.masks, [{ deny: ['delete_turn', 'compress_turns'] }], 'the mask still hides delete');
+  assert.deepEqual(other.masks, [{ deny: ['delete_turn', 'compress_turns', 'write_note'] }], 'the mask still hides delete');
   const error = await failure(callDeleteTool(other, { action: 'list' }));
   assert.ok(error);
   assert.match(error.message, /已关闭/);
@@ -2689,14 +2770,14 @@ await test('the compress tool is separate and has its own switch', async () => {
   const b = deleteBench();
   assert.equal(b.compressTool.def.name, 'compress_turns');
   assert.deepEqual(b.compressTool.def.parameters.properties.action.enum, ['list', 'compress']);
-  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns'] }]);
+  assert.deepEqual(b.masks, [{ deny: ['trim_context', 'delete_turn', 'compress_turns', 'write_note'] }]);
 
   b.command({ action: 'set_tool', tool: 'trim', mode: 'direct' });
-  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns'] }]);
+  assert.deepEqual(b.masks, [{ deny: ['delete_turn', 'compress_turns', 'write_note'] }]);
   b.command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
-  assert.deepEqual(b.masks, [{ deny: ['compress_turns'] }]);
+  assert.deepEqual(b.masks, [{ deny: ['compress_turns', 'write_note'] }]);
   b.command({ action: 'set_tool', tool: 'compress', mode: 'ask' });
-  assert.deepEqual(b.masks, []);
+  assert.deepEqual(b.masks, [{ deny: ['write_note'] }]);
 
   const json = JSON.parse(b.run({ action: 'list_json' }).text);
   assert.deepEqual(json.compressTool, { name: 'compress_turns', mode: 'ask', enabled: true });
@@ -2850,6 +2931,359 @@ await test('the compress tool refuses when its own switch is off and rejects oth
   assert.equal(b.session.log.some((e) => e.type === 'compaction/start'), false);
 });
 
+
+/* --------------------------------------------------------- notes feature */
+
+let notesWorkspaceSerial = 0;
+
+function notesBench(opts = {}) {
+  let workspace = opts.workspace;
+  if (!workspace) {
+    notesWorkspaceSerial += 1;
+    const root = path.join(TEST_ROOT, `notes-${notesWorkspaceSerial}-${Date.now()}`);
+    workspace = { root, home: path.join(root, 'home'), folder: path.join(root, 'notes') };
+    fs.mkdirSync(workspace.folder, { recursive: true });
+  }
+  process.env.DSH_HOME = workspace.home;
+  const b = bench(opts);
+  b.workspace = workspace;
+  return b;
+}
+
+async function notesRoute(b, name, body = {}) {
+  await b.readyServices();
+  const definition = b.routes.get('/api/context-trimmer/notes/' + name);
+  assert.ok(definition, `notes route ${name} must be registered`);
+  const response = await definition.fetch(new Request('http://notes.test' + definition.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  let payload = {};
+  try { payload = await response.json(); } catch { /* ignore */ }
+  return { status: response.status, ...payload };
+}
+
+const noteProvider = (bench, session = bench.session) => {
+  const definition = bench.promptContexts.find((entry) => entry.name === 'context-trimmer:notes');
+  assert.ok(definition, 'the notes runtime context must be registered');
+  return definition.text({ agent: { session } });
+};
+
+const callNoteTool = (bench, args, signal = new AbortController().signal) => bench.noteTool.def.execute(args, {
+  agent: { session: bench.session },
+  signal,
+  callId: 'call-model-note',
+});
+
+await test('notes: folder is required, Markdown files round-trip, and trash/purge semantics hold', async () => {
+  const b = notesBench();
+  await b.readyServices();
+  assert.ok(b.noteTool, 'write_note must be registered');
+  const before = await notesRoute(b, 'list');
+  assert.equal(before.ok, true);
+  assert.equal(before.folder, '');
+  assert.equal(before.notes.length, 0);
+
+  const noFolder = await notesRoute(b, 'save', { note: { title: 'x', body: 'y' } });
+  assert.equal(noFolder.ok, false);
+  assert.equal(noFolder.status, 400);
+  assert.match(noFolder.error.message, /文件夹/);
+
+  const missing = await notesRoute(b, 'folder', { path: path.join(b.workspace.root, 'missing') });
+  assert.equal(missing.ok, false);
+  const assigned = await notesRoute(b, 'folder', { path: b.workspace.folder });
+  assert.equal(assigned.ok, true);
+  assert.equal(assigned.folder, b.workspace.folder);
+
+  const literal = '- [ ] 写方案\n- [x] 补测试\n{{literal_var}}';
+  const saved = await notesRoute(b, 'save', {
+    note: { title: '本周计划', kind: 'checklist', color: 'mint', tags: ['#设计', '开发'], body: literal },
+  });
+  assert.equal(saved.ok, true, saved.error && saved.error.message);
+  const note = saved.note;
+  assert.match(note.id, /^n-[a-z0-9]+$/);
+  assert.deepEqual(note.tags, ['设计', '开发']);
+  assert.equal(note.trashed, false);
+  const files = fs.readdirSync(b.workspace.folder).filter((name) => name.endsWith('.md'));
+  assert.equal(files.length, 1);
+  const filePath = path.join(b.workspace.folder, files[0]);
+  const raw = fs.readFileSync(filePath, 'utf8');
+  assert.match(raw, /^---\n/);
+  assert.match(raw, /\ndsh_note: 1\n/);
+  assert.match(raw, /- \[ \] 写方案\n- \[x\] 补测试/);
+  assert.doesNotMatch(raw, /\b(injected|selected|selection)\b/i, 'selection must never be written to the note file');
+
+  // Unmanaged Markdown is ignored; malformed managed Markdown is reported and preserved.
+  fs.writeFileSync(path.join(b.workspace.folder, 'other.md'), '# unrelated markdown\n', 'utf8');
+  fs.writeFileSync(path.join(b.workspace.folder, 'broken.md'), '---\ndsh_note: 1\nid: bad id\ntitle: broken\n---\nbad body\n', 'utf8');
+  const listed = await notesRoute(b, 'list');
+  assert.equal(listed.notes.length, 1, 'only our managed valid note is listed');
+  assert.ok(listed.errors.some((entry) => entry.file === 'broken.md'));
+  assert.equal(listed.notes[0].body.includes('{{literal_var}}'), true);
+
+  const updated = await notesRoute(b, 'save', {
+    note: { id: note.id, title: '本周计划（更新）', kind: 'checklist', color: 'mint', tags: ['开发'], body: '- [x] 写方案', status: 'completed' },
+    expectedUpdated: note.updated,
+  });
+  assert.equal(updated.ok, true, updated.error && updated.error.message);
+  assert.equal(updated.note.status, 'completed');
+  assert.ok(updated.note.completed);
+  const stale = await notesRoute(b, 'save', { note: { id: note.id, title: '旧保存', body: 'x' }, expectedUpdated: note.updated });
+  assert.equal(stale.ok, false);
+  assert.match(stale.error.message, /外部修改/);
+
+  // An external editor changing the file is picked up by the next list refresh.
+  fs.writeFileSync(filePath, fs.readFileSync(filePath, 'utf8').replace('- [x] 写方案', '- [ ] 外部编辑'), 'utf8');
+  const external = await notesRoute(b, 'list');
+  assert.match(external.notes[0].body, /外部编辑/);
+
+  const activePurge = await notesRoute(b, 'purge', { id: note.id });
+  assert.equal(activePurge.ok, false, 'an active note cannot be permanently deleted directly');
+  assert.ok(fs.existsSync(filePath));
+  const trashed = await notesRoute(b, 'trash', { id: note.id });
+  assert.equal(trashed.ok, true);
+  assert.equal(trashed.note.trashed, true);
+  assert.ok(trashed.note.trashedAt);
+  assert.equal(fs.existsSync(filePath), true, 'moving to trash must keep the Markdown file');
+  const listedTrash = await notesRoute(b, 'list');
+  assert.equal(listedTrash.notes.find((entry) => entry.id === note.id).trashed, true);
+  const restored = await notesRoute(b, 'restore', { id: note.id });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.note.trashed, false);
+  assert.equal(restored.note.trashedAt, null);
+  await notesRoute(b, 'trash', { id: note.id });
+  const purged = await notesRoute(b, 'purge', { id: note.id });
+  assert.equal(purged.ok, true, purged.error && purged.error.message);
+  assert.equal(fs.existsSync(filePath), false, 'purge must unlink the Markdown file');
+  assert.ok(fs.existsSync(path.join(b.workspace.folder, 'other.md')), 'purge must not touch unrelated Markdown');
+
+  // The folder + remaining managed state survives a new Host instance.
+  const b2 = notesBench({ workspace: b.workspace });
+  const reloaded = await notesRoute(b2, 'list');
+  assert.equal(reloaded.folder, b.workspace.folder);
+  assert.equal(reloaded.notes.length, 0);
+});
+
+await test('notes: selection is per-session, bounded to five, and forced into runtime context', async () => {
+  const b = notesBench();
+  await b.readyServices();
+  await notesRoute(b, 'folder', { path: b.workspace.folder });
+  const a = (await notesRoute(b, 'save', { note: { title: '便签A', body: '正文A {{literal_var}}' } })).note;
+  const c = (await notesRoute(b, 'save', { note: { title: '便签C', body: '正文C' } })).note;
+  const d = (await notesRoute(b, 'save', { note: { title: '便签D', body: '正文D' } })).note;
+
+  assert.equal(b.promptContexts.length, 1);
+  const provider = b.promptContexts[0];
+  assert.equal(provider.required, true);
+  assert.equal(provider.interpolate, false);
+  assert.equal(provider.order, 300);
+  assert.equal(noteProvider(b), '', 'no selection -> no injected context');
+
+  const selected = b.command({ action: 'set_notes', ids: [a.id, c.id] });
+  assert.equal(selected.kind, 'success', selected.text);
+  const json = JSON.parse(b.run({ action: 'list_json' }).text);
+  assert.deepEqual(json.noteInjection.ids, [a.id, c.id]);
+  assert.equal(json.noteTool.name, 'write_note');
+  assert.equal(json.noteTool.mode, 'off');
+  const injected = noteProvider(b);
+  assert.match(injected, /用户选中的便签/);
+  assert.match(injected, new RegExp(`<note id="${a.id}"`));
+  assert.match(injected, /正文A \{\{literal_var\}\}/);
+  assert.match(injected, /正文C/);
+  assert.doesNotMatch(injected, /正文D/, 'unselected notes must not leak into the context');
+  assert.equal(injected.includes('</note>'), true);
+
+  const selectionEvent = [...b.session.log].reverse().find((ev) => ev.type === 'command/run'
+    && ev.data && ev.data.name === 'trim_context' && JSON.parse(ev.data.args).action === 'set_notes');
+  assert.ok(selectionEvent);
+  assert.doesNotMatch(selectionEvent.data.args, /正文A|正文C|literal_var/);
+  assert.match(selectionEvent.data.args, new RegExp(a.id));
+
+  const tooMany = b.command({ action: 'set_notes', ids: ['n-one', 'n-two', 'n-three', 'n-four', 'n-five', 'n-six'] });
+  assert.equal(tooMany.kind, 'error');
+  assert.deepEqual(JSON.parse(b.run({ action: 'list_json' }).text).noteInjection.ids, [a.id, c.id], 'an invalid selection event must be ignored');
+
+  // A trashed selected note is skipped, and comes back when restored.
+  await notesRoute(b, 'trash', { id: a.id });
+  const whileTrashed = noteProvider(b);
+  assert.doesNotMatch(whileTrashed, /正文A/);
+  assert.match(whileTrashed, /正文C/);
+  const trashedInfo = JSON.parse(b.run({ action: 'list_json' }).text).noteInjection;
+  assert.equal(trashedInfo.notes.find((row) => row.id === a.id).trashed, true);
+  await notesRoute(b, 'restore', { id: a.id });
+  assert.match(noteProvider(b), /正文A/, 'restoring a still-selected note resumes injection');
+
+  // Purging a selected note leaves a missing id that is skipped without writing the session log.
+  await notesRoute(b, 'trash', { id: c.id });
+  await notesRoute(b, 'purge', { id: c.id });
+  const whileMissing = noteProvider(b);
+  assert.doesNotMatch(whileMissing, /正文C/);
+  const missingInfo = JSON.parse(b.run({ action: 'list_json' }).text).noteInjection;
+  assert.equal(missingInfo.notes.find((row) => row.id === c.id).missing, true);
+  assert.deepEqual(missingInfo.ids, [a.id, c.id], 'ids remain in the session state; missing notes are just skipped');
+
+  // Clearing selection is valid and returns an empty string (no blank context section).
+  assert.equal(b.command({ action: 'set_notes', ids: [] }).kind, 'success');
+  assert.equal(noteProvider(b), '');
+  assert.ok(d.id);
+});
+
+await test('notes: a fork inherits selection, isolates later changes, and does not inherit the write switch', async () => {
+  const parent = new FakeSession(buildConversation());
+  const b = notesBench({ session: parent });
+  await b.readyServices();
+  await notesRoute(b, 'folder', { path: b.workspace.folder });
+  const a = (await notesRoute(b, 'save', { note: { title: '给分叉看的', body: '继承正文A' } })).note;
+  const c = (await notesRoute(b, 'save', { note: { title: '后来选的', body: '后来正文C' } })).note;
+  assert.equal(b.command({ action: 'set_notes', ids: [a.id] }).kind, 'success');
+  await b.readyServices();
+  assert.match(noteProvider(b, parent), /继承正文A/);
+
+  const forkEvents = parent.log.concat([{ type: 'session/end-seed', seq: parent.log.length, data: { inherited: true } }]);
+  const child = new FakeSession(forkEvents, forkEvents.length);
+  assert.match(noteProvider(b, child), /继承正文A/, 'the fork must inherit the parent selection at fork time');
+
+  // Parent moves on; the existing child must keep its snapshot.
+  assert.equal(b.command({ action: 'set_notes', ids: [c.id] }).kind, 'success');
+  assert.match(noteProvider(b, parent), /后来正文C/);
+  assert.doesNotMatch(noteProvider(b, parent), /继承正文A/);
+  assert.match(noteProvider(b, child), /继承正文A/);
+  assert.doesNotMatch(noteProvider(b, child), /后来正文C/);
+
+  // A child's own selection wins for itself only.
+  child.append('command/run', {
+    commandId: 'child-select', name: 'trim_context',
+    args: JSON.stringify({ action: 'set_notes', ids: [c.id] }), source: { kind: 'user' },
+  });
+  assert.match(noteProvider(b, child), /后来正文C/);
+  assert.match(noteProvider(b, parent), /后来正文C/);
+  assert.equal(b.command({ action: 'set_notes', ids: [] }).kind, 'success');
+  assert.equal(noteProvider(b, parent), '');
+  assert.match(noteProvider(b, child), /后来正文C/, 'clearing the parent must not clear an existing fork');
+
+  // The write switch follows the existing ownEvents() authorization rule: not inherited.
+  const p2 = new FakeSession(buildConversation());
+  p2.append('command/run', {
+    commandId: 'parent-note-switch', name: 'trim_context',
+    args: JSON.stringify({ action: 'set_tool', tool: 'note', mode: 'direct' }), source: { kind: 'user' },
+  });
+  const c2Events = p2.log.concat([{ type: 'session/end-seed', seq: p2.log.length, data: { inherited: true } }]);
+  const c2 = new FakeSession(c2Events, c2Events.length);
+  assert.equal(masksFor(p2).some((mask) => !mask.deny.includes('write_note')), true, 'parent note switch is on');
+  assert.equal(masksFor(c2).some((mask) => mask.deny.includes('write_note')), true, 'a fork starts with model note writing denied');
+});
+
+await test('notes: write_note is a switched, confirmation-aware create/update tool with no delete surface', async () => {
+  const questions = fakeQuestions({ answers: [{ id: 'q', selected: ['确认新建便签'] }] });
+  const b = notesBench({ questions });
+  await b.readyServices();
+  await notesRoute(b, 'folder', { path: b.workspace.folder });
+  await b.readyServices();
+
+  const def = b.noteTool.def;
+  assert.equal(def.name, 'write_note');
+  assert.deepEqual(Object.keys(def.parameters.properties).sort(), ['color', 'content', 'id', 'kind', 'reason', 'status', 'tags', 'title']);
+  assert.deepEqual(def.parameters.required, ['content']);
+  assert.equal(def.parameters.properties.action, undefined);
+  assert.equal(def.parameters.properties.trashed, undefined);
+  assert.equal(b.registered.some((entry) => entry.def.name !== 'write_note' && /delete.*note|note.*delete|trash.*note/i.test(entry.def.name)), false);
+  assert.equal(b.masks.some((mask) => mask.deny.includes('write_note')), true, 'write_note starts off');
+  const off = await failure(callNoteTool(b, { title: 'x', content: 'y' }));
+  assert.ok(off);
+  assert.match(off.message, /已关闭/);
+
+  b.command({ action: 'set_tool', tool: 'note', mode: 'ask' });
+  assert.equal(b.masks.some((mask) => mask.deny.includes('write_note')), false);
+  assert.deepEqual(JSON.parse(b.run({ action: 'list_json' }).text).noteTool, { name: 'write_note', mode: 'ask', enabled: true });
+  const out = await callNoteTool(b, {
+    title: '会议纪要', content: '## 结论\n- 通过', tags: ['工作'], color: 'blue', reason: '记录会议',
+  });
+  assert.equal(questions.calls.length, 1);
+  const card = questions.calls[0].questions[0];
+  assert.equal(card.header, '确认写便签');
+  assert.match(card.question, /新建便签/);
+  assert.match(card.detail, /会议纪要/);
+  assert.match(card.detail, /记录会议/);
+  assert.match(card.detail, /不会删除便签/);
+  assert.deepEqual(card.options.map((option) => option.label), ['确认新建便签', '取消']);
+  assert.match(out.text, /已新建便签/);
+  let listed = await notesRoute(b, 'list');
+  assert.equal(listed.notes.length, 1);
+  const id = listed.notes[0].id;
+  assert.equal(listed.notes[0].color, 'blue');
+  assert.equal(listed.notes[0].title, '会议纪要');
+  assert.deepEqual(JSON.parse(b.run({ action: 'list_json' }).text).noteInjection.ids, [], 'writing a note must not select it');
+
+  // Cancel writes nothing.
+  const cancelBench = notesBench({ questions: fakeQuestions({ answers: [{ id: 'q', selected: ['取消'] }] }) });
+  await notesRoute(cancelBench, 'folder', { path: cancelBench.workspace.folder });
+  cancelBench.command({ action: 'set_tool', tool: 'note', mode: 'ask' });
+  const cancelled = await callNoteTool(cancelBench, { title: '不保存', content: '不会写' });
+  assert.match(cancelled.text, /取消了本次/);
+  assert.equal((await notesRoute(cancelBench, 'list')).notes.length, 0);
+
+  // Typed feedback goes back to the model and writes nothing.
+  const feedbackBench = notesBench({ questions: fakeQuestions({ answers: [{ id: 'q', selected: [], custom: '标题再短一点' }] }) });
+  await notesRoute(feedbackBench, 'folder', { path: feedbackBench.workspace.folder });
+  feedbackBench.command({ action: 'set_tool', tool: 'note', mode: 'ask' });
+  const feedback = await callNoteTool(feedbackBench, { title: '一个很长的标题', content: '正文' });
+  assert.match(feedback.text, /用户没有确认/);
+  assert.match(feedback.text, /标题再短一点/);
+  assert.equal((await notesRoute(feedbackBench, 'list')).notes.length, 0);
+
+  // Direct update requires no card and changes the Markdown file.
+  b.command({ action: 'set_tool', tool: 'note', mode: 'direct' });
+  const callsBefore = questions.calls.length;
+  const updated = await callNoteTool(b, { id, title: '会议纪要（更新）', content: '更新后的正文' });
+  assert.match(updated.text, /已更新便签/);
+  assert.equal(questions.calls.length, callsBefore);
+  listed = await notesRoute(b, 'list');
+  assert.equal(listed.notes[0].body, '更新后的正文');
+  assert.equal(listed.notes[0].title, '会议纪要（更新）');
+
+  // Trashed notes cannot be updated through the tool; restore remains a UI action.
+  await notesRoute(b, 'trash', { id });
+  const trashedEdit = await failure(callNoteTool(b, { id, content: '偷改' }));
+  assert.ok(trashedEdit);
+  assert.match(trashedEdit.message, /垃圾桶/);
+
+  // No configured folder: the tool reports the setup requirement instead of guessing a path.
+  const noFolderBench = notesBench({ questions: fakeQuestions({}) });
+  noFolderBench.command({ action: 'set_tool', tool: 'note', mode: 'direct' });
+  const noFolder = await failure(callNoteTool(noFolderBench, { title: 'x', content: 'y' }));
+  assert.ok(noFolder);
+  assert.match(noFolder.message, /文件夹/);
+
+  // Empty content and oversized content are refused before writing.
+  b.command({ action: 'set_tool', tool: 'note', mode: 'direct' });
+  assert.ok(await failure(callNoteTool(b, { title: '空', content: '   ' })));
+  assert.ok(await failure(callNoteTool(b, { title: '太长', content: 'x'.repeat(8001) })));
+});
+
+await test('notes: client helpers and chunk handoff load through the independent frontend module', async () => {
+  const plugin = await loadClientPlugin();
+  const helpers = plugin.__notes && plugin.__notes.__test;
+  assert.ok(helpers, 'the notes chunk must expose its test helpers');
+  assert.deepEqual(helpers.parseTagsText('#设计, 开发  设计\n#上线'), ['设计', '开发', '上线']);
+  assert.deepEqual(helpers.checklistToMarkdown([{ done: false, text: '写方案' }, { done: true, text: '补测试' }]), '- [ ] 写方案\n- [x] 补测试');
+  const items = helpers.parseChecklistItems('- [x] 完成\n普通行\n- [ ] 未完成');
+  assert.deepEqual(items, [{ done: true, text: '完成' }, { done: false, text: '普通行' }, { done: false, text: '未完成' }]);
+  assert.equal(helpers.parseChecklistItems('').length, 1, 'an empty checklist editor still has one editable row');
+  assert.equal(helpers.apiUrl('list'), '/api/context-trimmer/notes/list');
+  const previousDocument = globalThis.document;
+  try {
+    globalThis.document = { baseURI: 'http://127.0.0.1:51921/proxy/sub/' };
+    assert.equal(helpers.apiUrl('list'), 'http://127.0.0.1:51921/proxy/sub/api/context-trimmer/notes/list');
+    globalThis.document = { baseURI: 'http://127.0.0.1:51921/' };
+    assert.equal(helpers.apiUrl('list'), 'http://127.0.0.1:51921/api/context-trimmer/notes/list');
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
+try {
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+} catch { /* Windows may briefly hold a file from a watcher */ }
 
 /* ---------------------------------------------------------------- summary */
 const failed = results.filter((ok) => !ok).length;

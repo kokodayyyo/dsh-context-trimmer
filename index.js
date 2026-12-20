@@ -62,7 +62,13 @@
  * for the rest of the session, which is a decision about the user's setup rather
  * than about context size. The switches are commands, so the model cannot grant
  * itself authority — command invocations are not model-reachable.
+ *
+ * The isolated `notes/` feature adds a fourth switched tool, `write_note`, and
+ * a separate `set_notes` action for per-session injection selection. Notes
+ * storage, runtime context, and browser API live in `notes/host.js`; this file
+ * only wires commands, tool masks and the shared confirmation-card helper.
  */
+import { createNotesFeature, NOTE_TOOL } from './notes/host.js';
 
 export const name = 'dsh-context-trimmer-host';
 export const inject = ['commands', 'sessions'];
@@ -72,7 +78,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b30-dsh-030';
+const HOST_BUILD = 'b31-notes-030';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -1858,7 +1864,7 @@ function listTurns(session) {
  * and fills previews from it by `userSeq`; `{"action":"list"}` remains the human
  * report that carries the text.
  */
-function listTurnsJson(session) {
+function listTurnsJson(session, notes) {
   const { turns, blocked } = describeTurns(session);
   return ok(JSON.stringify({
     build: HOST_BUILD,
@@ -1867,6 +1873,10 @@ function listTurnsJson(session) {
     tool: toolInfo(session),
     deleteTool: deleteToolInfo(session),
     compressTool: compressToolInfo(session),
+    noteTool: noteToolInfo(session),
+    noteInjection: notes && typeof notes.injectionInfo === 'function'
+      ? notes.injectionInfo(session)
+      : { max: 5, ids: [], notes: [], folderConfigured: false, warning: '' },
   }));
 }
 
@@ -2069,6 +2079,11 @@ function compressToolInfo(session) {
   return { name: COMPRESS_TOOL, mode, enabled: mode !== MODE_OFF };
 }
 
+function noteToolInfo(session) {
+  const mode = toolMode(session, 'note');
+  return { name: NOTE_TOOL, mode, enabled: mode !== MODE_OFF };
+}
+
 /** Cached per-session switch answers, invalidated by any new event. */
 const TOOL_MODE = new Map();
 
@@ -2106,6 +2121,7 @@ function toolModeCache(session) {
   let trim = MODE_OFF;
   let erase = MODE_OFF;
   let compress = MODE_OFF;
+  let note = MODE_OFF;
   const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
   for (const ev of events) {
     if (!ev || ev.type !== 'command/run') continue;
@@ -2122,9 +2138,10 @@ function toolModeCache(session) {
     if (mode === null) continue;
     if (parsed.tool === 'delete') erase = mode;
     else if (parsed.tool === 'compress') compress = mode;
+    else if (parsed.tool === 'note') note = mode;
     else trim = mode;
   }
-  const entry = { seq: session.seq, trim, delete: erase, compress };
+  const entry = { seq: session.seq, trim, delete: erase, compress, note };
   TOOL_MODE.set(session.id, entry);
   if (TOOL_MODE.size > 64) TOOL_MODE.delete(TOOL_MODE.keys().next().value);
   return entry;
@@ -2135,6 +2152,7 @@ function toolMode(session, kind = 'trim') {
   const entry = toolModeCache(session);
   if (kind === 'delete') return entry.delete;
   if (kind === 'compress') return entry.compress;
+  if (kind === 'note') return entry.note;
   return entry.trim;
 }
 
@@ -2154,6 +2172,11 @@ const MODE_TEXT = {
     [MODE_ASK]: '已开启（需确认）：模型可以提议把若干轮压缩为摘要，写入前会弹出确认卡片。',
     [MODE_DIRECT]: '已开启（直接压缩）：模型不再询问就删除所选轮次并写入摘要，不可撤销。',
   },
+  note: {
+    [MODE_OFF]: `已关闭：模型看不到 ${NOTE_TOOL}。`,
+    [MODE_ASK]: '已开启（需确认）：模型可以提议新建或更新便签，写入前会弹出确认卡片。',
+    [MODE_DIRECT]: '已开启（直接写便签）：模型不再询问就写入便签文件；不会删除便签、不会修改注入选择。',
+  },
 };
 
 /**
@@ -2169,7 +2192,9 @@ function setTool(session, payload) {
     ? 'delete'
     : payload && payload.tool === 'compress'
       ? 'compress'
-      : 'trim';
+      : payload && payload.tool === 'note'
+        ? 'note'
+        : 'trim';
   const mode = (payload && resolveMode(payload)) || MODE_OFF;
   TOOL_MODE.delete(session.id);
   return ok(`${MODE_TEXT[kind][mode]}（下一次模型请求生效。）`);
@@ -2219,6 +2244,12 @@ function repairTransaction(session) {
 }
 
 export function apply(ctx) {
+  const notes = createNotesFeature(ctx);
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try { notes.dispose(); } catch { /* ignore */ }
+    });
+  }
   const dispose = ctx.commands.register({
     name: 'trim_context',
     description: '查看并修剪当前会话的上下文（list / trim_tools / delete_turn / compress_turns / strip_injected）',
@@ -2243,13 +2274,21 @@ export function apply(ctx) {
       const action = payload && payload.action;
       try {
         if (action === 'list') return listTurns(session);
-        if (action === 'list_json') return listTurnsJson(session);
+        if (action === 'list_json') return listTurnsJson(session, notes);
         if (action === 'build') return ok(`Host 构建版本：${HOST_BUILD}`);
         // The switch. It records nothing itself: the command service already
         // appends `command/run` with this raw JSON as `args`, and `toolMode`
         // reads the LAST such record. That makes the switch durable and
         // per-session without a new event type or a settings write.
         if (action === 'set_tool') return setTool(session, payload);
+        // Per-session note selection. Like set_tool this handler records
+        // nothing itself: the command/run row is folded by the notes session
+        // projection (or the fallback full-log scanner) — including inherited
+        // rows after a fork.
+        if (action === 'set_notes') {
+          const selected = notes.setSessionNotes(session, payload);
+          return ok(selected.text);
+        }
 
         const log = logEvents(session);
         const env = {
@@ -2304,6 +2343,16 @@ export function apply(ctx) {
           }
         }
       }
+      try {
+        registered.set(NOTE_TOOL, child.tools.register(noteModelTool(ctx, notes)));
+      } catch (err) {
+        if (typeof console !== 'undefined') {
+          console.error('[context-trimmer] note tool registration failed:', err);
+        }
+      }
+
+      const allToolKinds = [...Object.keys(CAPABILITY), 'note'];
+      const toolNameOf = (kind) => (kind === 'note' ? NOTE_TOOL : CAPABILITY[kind].tool);
 
       /** Agents the harness currently knows about, if the service is composed. */
       const currentAgents = () => {
@@ -2328,10 +2377,10 @@ export function apply(ctx) {
             /* ignore */
           }
         }
-        const denied = Object.keys(CAPABILITY)
-          .filter((kind) => registered.has(CAPABILITY[kind].tool))
+        const denied = allToolKinds
+          .filter((kind) => registered.has(toolNameOf(kind)))
           .filter((kind) => toolMode(agent && agent.session, kind) === MODE_OFF)
-          .map((kind) => CAPABILITY[kind].tool);
+          .map((kind) => toolNameOf(kind));
         if (denied.length === 0) return;
         try {
           // Denying an inherited name is legal even before any step captures it;
@@ -2451,6 +2500,109 @@ function modelTool(ctx, kind) {
       return runModelAction(ctx, exec, kind, args);
     },
   };
+}
+
+const NOTE_KIND_ENUM = ['text', 'checklist', 'code', 'quote'];
+const NOTE_COLOR_ENUM = ['yellow', 'mint', 'blue', 'coral', 'lavender', 'frost'];
+const NOTE_STATUS_ENUM = ['todo', 'completed'];
+
+/**
+ * The agent-facing note writer. It is deliberately create/update only: there
+ * is no delete, archive, restore, purge, folder-change or selection action.
+ */
+function noteModelTool(ctx, notes) {
+  return {
+    name: NOTE_TOOL,
+    description: '在用户指定的便签文件夹中新建或更新一张 Markdown 便签。'
+      + '只支持新建（不传 id）和更新（传已有 id）；不提供删除、归档、恢复或彻底删除功能，也不能修改便签文件夹或当前会话的注入选中集合。'
+      + '正文必须是非空 Markdown，最多 8000 字符。更新时未提供的标题、类型、颜色、标签、状态保持原值；新便签默认类型 text、颜色 yellow、状态 todo。'
+      + '若便签已在当前会话被选为注入内容，更新后的正文会在下一次模型请求生效。'
+      + '默认需要用户在确认卡片上同意才会写入；用户取消或给出意见时不要重复原样提议。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '更新已有便签时的便签 ID；省略表示新建。' },
+        title: { type: 'string', description: '便签标题；新建时省略默认为“未命名便签”，更新时省略保持原值。' },
+        content: { type: 'string', description: 'Markdown 正文，非空且最多 8000 字符。' },
+        kind: { type: 'string', enum: NOTE_KIND_ENUM, description: '便签展示类型：text / checklist / code / quote。' },
+        tags: { type: 'array', items: { type: 'string' }, description: '标签列表；提供时替换原标签，最多 30 个。' },
+        color: { type: 'string', enum: NOTE_COLOR_ENUM, description: '便签颜色。' },
+        status: { type: 'string', enum: NOTE_STATUS_ENUM, description: '便签状态：todo 或 completed。' },
+        reason: { type: 'string', description: '给用户看的写便签理由，会显示在确认卡片上。' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      return runNoteAction(ctx, exec, args, notes);
+    },
+  };
+}
+
+async function runNoteAction(ctx, exec, args, notes) {
+  const session = exec && exec.agent && exec.agent.session;
+  if (!session) throw new Error(`${NOTE_TOOL} 需要一个会话`);
+  const mode = toolMode(session, 'note');
+  if (mode === MODE_OFF) {
+    throw new Error('模型写便签已关闭：请在会话右侧栏「上下文修剪器」的便签注入区域打开开关');
+  }
+  const plan = await notes.planAgentWrite(args);
+  if (mode === MODE_DIRECT) return { text: await notes.commitAgentWrite(plan) };
+
+  const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
+  if (!questions || typeof questions.ask !== 'function') {
+    throw new Error('无法弹出确认卡片（本组合没有 userQuestions 服务）：请改用便签页编辑，或在便签注入区域把开关设为「直接写便签」。');
+  }
+  const answer = await askNoteConfirmation(questions, exec, plan, args.reason);
+  if (answer.kind === 'feedback') {
+    return {
+      text: `用户没有确认，并给出了意见（本次未写入）：${answer.text}\n请按这条意见重新判断；不要重复原样提议。`,
+    };
+  }
+  if (answer.kind === 'timeout') return { text: '用户没有在 10 分钟内确认，本次写便签已放弃。' };
+  if (answer.kind !== 'confirm') return { text: '用户取消了本次写便签，未做任何修改。' };
+  return { text: await notes.commitAgentWrite(plan) };
+}
+
+function noteDetail(plan, reason) {
+  const lines = [];
+  if (typeof reason === 'string' && reason.trim() !== '') lines.push(`理由：${clip(reason, 600)}`, '');
+  const action = plan.action === 'update' ? '更新便签' : '新建便签';
+  lines.push(`建议${action}：《${plan.note.title || '未命名便签'}》`);
+  lines.push(`ID：${plan.id} · 类型：${plan.note.kind} · 状态：${plan.note.status} · 颜色：${plan.note.color}`);
+  if (Array.isArray(plan.note.tags) && plan.note.tags.length > 0) lines.push(`标签：${plan.note.tags.join('、')}`);
+  lines.push('', `正文预览（${plan.note.body.length} 字符）：`);
+  lines.push(clip(plan.note.body, 1200));
+  lines.push('');
+  lines.push(plan.action === 'update'
+    ? '确认后：更新对应 Markdown 文件；如果该便签已被会话选为注入内容，下一次模型请求会使用新正文。'
+    : '确认后：在便签文件夹中新写一个 Markdown 文件；不会自动加入注入选中。');
+  lines.push('本工具不会删除便签，也不会把便签移入或移出垃圾桶。');
+  return lines.join('\n');
+}
+
+async function askNoteConfirmation(questions, exec, plan, reason) {
+  const confirm = plan.action === 'update' ? '确认更新便签' : '确认新建便签';
+  const question = {
+    id: `note-${plan.action === 'update' ? plan.id : 'new'}-${Date.now()}`,
+    header: '确认写便签',
+    question: `按建议${plan.action === 'update' ? '更新' : '新建'}便签《${plan.note.title || '未命名便签'}》？`,
+    detail: noteDetail(plan, reason),
+    options: [
+      { label: confirm, description: plan.action === 'update' ? '更新对应的 Markdown 便签文件' : '在便签文件夹中新写一个 Markdown 文件' },
+      { label: '取消', description: '不做任何修改' },
+    ],
+  };
+  return askQuestionCard(questions, exec, question, confirm, '写便签');
 }
 
 /** What each tool promises. The two differ in what they take away. */

@@ -9,12 +9,12 @@
 | 项目 | 值 |
 | --- | --- |
 | npm 包名 | `@local/dsh-context-trimmer`（仅供本地 `link:`，未发布 npm） |
-| 版本 | `2.6.1` |
-| Host 构建号 | `b30-dsh-030`（`index.js` 的 `HOST_BUILD`） |
-| 实测 DSH | `0.3.0-rc.1` |
+| 版本 | `2.7.0` |
+| Host 构建号 | `b31-notes-030`（`index.js` 的 `HOST_BUILD`） |
+| 实测 DSH | `0.3.0-rc.4` |
 | `engines.dsh` | `>=0.3.0-rc.1` |
 | 仓库 | https://github.com/kokodayyyo/dsh-context-trimmer，分支 `main` |
-| 测试 | 合成 `88/88`，真实模块 `12/12` |
+| 测试 | 合成 `93/93`，真实模块 `13/13` |
 
 改代码后至少检查：`package.json` 的 `version`、`index.js` 的 `HOST_BUILD`（只在 Host 行为/输出有变化时上调）、`README.md` 里的版本号 / 构建号 / 用例数。
 
@@ -22,25 +22,31 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `index.js` | Host：`/trim_context` 命令、轮次识别、`trim_context` / `delete_turn` / `compress_turns` 三个模型工具、三档开关、确认卡片、表面 replacement 写入 |
-| `client.js` | Web：右侧栏面板、输入框按钮、降级面板、三个开关、压缩建议输入框、确认卡片接入 |
+| `index.js` | Host 入口：`/trim_context` 命令、轮次识别、四个模型工具（`trim_context` / `delete_turn` / `compress_turns` / `write_note`）、四档三态开关（`trim` / `delete` / `compress` / `note`）、确认卡片接线、表面 replacement 写入 |
+| `notes/markdown.js` | 便签 Markdown frontmatter 读写、ID/文件名/字段校验 |
+| `notes/store.js` | 选定文件夹的便签库、监听/缓存、原子写、垃圾桶/恢复/彻底删除、`write_note` 计划/提交 |
+| `notes/selection.js` | 会话 `set_notes` 命令解析、`sessionProjections` 定义、fallback 完整日志增量扫描 |
+| `notes/host.js` | 可选服务接线：会话投影、`systemPrompt.context`、`connection.fetch.register` HTTP API；供 `index.js` 调用的 facade |
+| `frontend/client.js` | Web 入口：右侧栏面板、输入框按钮、降级面板、三档开关、压缩建议输入框、确认卡片接入；`deps` 声明并加载 notes chunk |
+| `frontend/client.notes.js` | Web 独立 chunk：全局便签页、文件夹选择、固定便签网格、编辑弹窗、垃圾桶、会话注入选择区、第四个开关 |
 | `cordis.patch.yml` | 把插件插入 DSH 插件树；必须位于仓库根目录 |
-| `package.json` | bundle/client 声明、exports、`files`、版本与 `engines.dsh` |
-| `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量测试；自带恢复规则复刻 |
-| `test-real.mjs` | 用本机真实 DSH 模块加载插件并校验真实撤销/恢复路径 |
-| `locale/zh.json`、`locale/en.json` | 插件元数据；中文名目前在 `locale/zh.json` 的 `meta.title`（「会话上下文裁剪器」） |
+| `package.json` | bundle/client 声明、exports、`files`、版本、`engines.dsh`、运行时依赖（`js-yaml`、`zod`） |
+| `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量、便签存储/选中/fork/写工具/chunk 交接测试；自带恢复规则复刻 |
+| `test-real.mjs` | 用本机真实 DSH 模块加载插件并校验真实撤销/恢复路径、真实 Session 的笔记注入与写入 |
+| `locale/zh.json`、`locale/en.json` | 插件元数据 |
 | `README.md` | 用户文档 |
 | `MAINTENANCE.md` | 本文件 |
 
-当前 DSH profile 用 `link:` 把本仓库接到 `desktop` profile（目录 `C:\Users\YJC\.dsh\profiles\desktop`）；仓库本身没有构建步骤和运行时依赖。
+当前 DSH profile 用 `link:` 把本仓库接到 `desktop` profile（目录 `C:\Users\YJC\.dsh\profiles\desktop`）；仓库本身没有构建步骤，但运行时依赖 `js-yaml` / `zod` 已声明在 `package.json` 并由 `package-lock.json` 锁定（发布/安装时需确保依赖已安装）。前端拆到独立 `frontend/`，便签 Host 在 `notes/`，不要把它们重新塞回 `index.js` / `frontend/client.js`。
 
 ## 2. 本地加载与改动生效
 
 1. 修改源文件后先做语法检查和两套测试（见下一节）。
 2. **改 Host**（`index.js`、`package.json`、`cordis.patch.yml` 等）：在 DSH 中重启进程；Host 只在启动时加载。
-3. **只改 Client**（`client.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。
-4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b30-dsh-030`）。
-5. 开关状态存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。
+3. **只改 Client**（`frontend/client.js` / `frontend/client.notes.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。`frontend/client.js` 是唯一 `./client` 入口，`frontend/client.notes.js` 必须留在同目录并保持 chunk 名字 `client.notes.js`（DSH 只从入口所在目录提供 `client.<name>.js`）。
+4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b31-notes-030`）。
+5. 开关状态（含模型写便签）存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。**便签选中集合相反**：它按会话从完整日志（含 fork 继承前缀）读取，fork 会继承；改 `notes/selection.js` 时不要把这两套语义混在一起。
+6. 便签文件夹路径存 `$DSH_HOME/data/dsh-context-trimmer/state.json`；测试或本地隔离必须把 `DSH_HOME` 指向临时目录，别让自动化测试读写用户的真实便签。
 
 > Windows 上编辑含中文的 Markdown/源码时请保持 UTF-8。不要用 PowerShell 文本重定向（`>`、`Out-File` 等）做中文内容的往返覆盖，本机曾因此把 README 写成乱码。
 
@@ -50,7 +56,12 @@
 
 ```powershell
 node --check index.js
-node --check client.js
+node --check notes/markdown.js
+node --check notes/store.js
+node --check notes/selection.js
+node --check notes/host.js
+node --check frontend/client.js
+node --check frontend/client.notes.js
 node test-synthetic.mjs
 ```
 
@@ -62,7 +73,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 & 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
 ```
 
-当前期望输出为 `88/88 passed` 与 `12/12 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。
+当前期望输出为 `93/93 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
 
 可选：`TRIMMER_LOG=<session.v4.jsonl.zstd> npm test` 可额外回放一份真实会话并执行一次修剪。
 
@@ -77,6 +88,9 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 3. 打开一个模型工具的「需确认」，让模型提出一次操作，确认输入区出现卡片；点取消不写入，再测确认写入。
 4. 「压缩建议…」输入 `x-y` 后发送，模型收到普通用户消息并回复摘要建议；这个按钮本身不应写会话。
 5. 做真实写入后，列表行状态和后续轮次号正常，日志里出现本插件的 `trimmer.mode`（`trim` / `remove` / `compress`）。
+6. **便签**：左侧栏「便签」入口打开独立页面；未指定文件夹时不能新建/编辑。选择一个临时文件夹后可新建便签，文件确实以 `.md` 落在该文件夹；删除后在「垃圾桶」可见，能恢复；垃圾桶内「彻底删除」后对应 `.md` 消失；未管理的 `.md` 不受影响。
+7. 会话右侧栏「便签注入」：选 1–5 个便签，`N/5` 正确，刷新/下一次模型请求后仍然选中；第 6 个无法添加；`模型便签` 按钮按 `关 → 需确认 → 直接 → 关` 循环；`write_note` 在需确认档弹「确认写便签」卡片、取消不写、确认写文件。fork 当前会话后，子会话应继承注入选中，但模型写便签开关从关开始。
+8. 垃圾桶中的已选便签不参与注入；恢复后若仍在当前会话选中集合中则恢复注入。
 
 演示时尽量不要在真实会话里使用「直接」档；`ask` 档足以覆盖确认卡片路径。
 
@@ -95,10 +109,14 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文。
 - **「压缩建议…」只发普通用户消息**：通过 Client 会话服务 `session.prompt([...], 'queue')` 发给模型，不会直接写压缩事务。旧的手选起止轮次 + 手填摘要面板流程已移除；手动写入仍可用 `/trim_context` 命令。
 - **`strip_injected` 是面板专属**：模型工具不暴露它；持久注入清除前需要确认。
+- **便签 Markdown 是唯一内容事实源**：不要新增便签 JSON 数据库；全局 `state.json` 只保存文件夹等设置。软删除/恢复只改 frontmatter 的 `trashed`/`trashedAt`，彻底删除才 `unlink` 对应 `.md`；只处理带 `dsh_note: 1` 的受管文件。
+- **便签选中按会话独立、fork 继承**：选中通过 `set_notes` 写入 `command/run`，projection/fallback 读取完整日志（包含继承前缀）；模型写便签开关用 `ownEvents()`，不继承。写工具只有新建/更新，没有删除/恢复/彻底删除动作，也不能修改选中或文件夹。
+- **便签运行时上下文必须同步**：`systemPrompt.context` 的 `text` 只能读内存缓存；文件 IO 走异步串行队列与 watcher/refresh。使用 `required: true` + `interpolate: false`，避免便签里的 `{{…}}` 被当作提示词变量。
+- **便签前端独立 chunk**：全局便签页面、编辑弹窗、垃圾桶、会话注入选择区都在 `frontend/client.notes.js`；修剪器入口只在 `apply` 里调用 `registerNotesUi` 并挂 `NotesInjectSection`，不要把便签 UI 写回 `frontend/client.js`。
 
 ## 5. 更新插件版本
 
-1. 按改动范围定版本号（当前是 `2.6.1`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
+1. 按改动范围定版本号（当前是 `2.7.0`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
 2. 改 `package.json` 的 `version`。
 3. 如果改了 Host 行为、命令输出或客户端依赖的字段，上调 `index.js` 的 `HOST_BUILD`，并同步更新 `README.md` 的版本、构建号和排查表里的 build 示例。
 4. 更新 README 中受影响的按钮说明、测试用例数、限制清单；不要留下旧按钮旧行为。

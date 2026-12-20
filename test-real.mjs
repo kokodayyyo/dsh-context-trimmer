@@ -16,11 +16,15 @@
  * prints SKIP and exits 0 so `npm test` stays green on a bare checkout.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// Keep real-module tests away from the user's actual notes folder/state file.
+const TEST_HOME_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ctr-real-'));
+process.env.DSH_HOME = TEST_HOME_ROOT;
 
 function candidates() {
   const list = [];
@@ -171,25 +175,61 @@ function buildSession() {
   return session;
 }
 
-function harness(session) {
+function harness(session, opts = {}) {
   let handler = null;
   const registered = [];
+  const routes = new Map();
+  const promptContexts = [];
+  const scope = (extra) => ({
+    ...extra,
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
+  });
   const ctx = {
-    get: () => undefined,
+    get: (name) => {
+      if (name === 'userQuestions') return opts.questions;
+      if (name === 'tokenMeter') return opts.meter;
+      return undefined;
+    },
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
     sessions: { get: () => session },
     commands: { register: (def) => { handler = def.handler; return () => {}; } },
     inject: (deps, cb) => {
-      if (!Array.isArray(deps) || !deps.includes('tools')) return;
-      cb({
-        tools: {
-          register: (def, options) => {
-            registered.push({ def, options });
-            return () => {};
+      if (!Array.isArray(deps)) return;
+      if (deps.includes('tools')) {
+        cb(scope({
+          tools: {
+            register: (def, options) => {
+              registered.push({ def, options });
+              return () => {};
+            },
           },
-        },
-        effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {}; },
-      });
+        }));
+      }
+      if (deps.includes('connection')) {
+        cb(scope({
+          connection: {
+            fetch: {
+              register: (definition) => {
+                routes.set(definition.path, definition);
+                return () => { routes.delete(definition.path); };
+              },
+            },
+          },
+        }));
+      }
+      if (deps.includes('systemPrompt')) {
+        cb(scope({
+          systemPrompt: {
+            context: (definition) => {
+              promptContexts.push(definition);
+              return () => {
+                const index = promptContexts.indexOf(definition);
+                if (index !== -1) promptContexts.splice(index, 1);
+              };
+            },
+          },
+        }));
+      }
     },
   };
   pluginMod.apply(ctx);
@@ -216,9 +256,12 @@ function harness(session) {
     invoke,
     command,
     registered,
+    routes,
+    promptContexts,
     tool: registered.find((t) => t.def.name === 'trim_context'),
     deleteTool: registered.find((t) => t.def.name === 'delete_turn'),
     compressTool: registered.find((t) => t.def.name === 'compress_turns'),
+    noteTool: registered.find((t) => t.def.name === 'write_note'),
   };
 }
 
@@ -450,8 +493,8 @@ await test('a model trim written inside an open step still restores', async () =
   // 0.3 has no registration-time predicate: visibility is a per-agent deny mask
   // (`agent.ctx.tools.restrict`) applied by `apply`. This file owns the write
   // path, so it only checks that both tools reached the real registry.
-  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
-  assert.deepEqual(registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context']);
+  assert.equal(registered.length, 4, 'all four tools must reach the real registry');
+  assert.deepEqual(registered.map((entry) => entry.def.name).sort(), ['compress_turns', 'delete_turn', 'trim_context', 'write_note']);
   command({ action: 'set_tool', mode: 'direct' });
 
   const before = [...session.surface.nodes];
@@ -511,7 +554,7 @@ await test('a model delete written inside an open step still restores', async ()
   }, { surfaceOp: 'append' });
   session.append('tool/call', { turn: 4, step: 1, callId: 'c-del', name: 'delete_turn', arguments: '{"action":"delete","turn":1}' });
 
-  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
+  assert.equal(registered.length, 4, 'all four tools must reach the real registry');
   command({ action: 'set_tool', tool: 'delete', mode: 'direct' });
 
   const before = [...session.surface.nodes];
@@ -563,7 +606,7 @@ await test('a model compress written inside an open step still restores', async 
   }, { surfaceOp: 'append' });
   session.append('tool/call', { turn: 4, step: 1, callId: 'c-compress', name: 'compress_turns', arguments: '{"action":"compress","from":1,"to":1,"summary":"short"}' });
 
-  assert.equal(registered.length, 3, 'all three tools must reach the real registry');
+  assert.equal(registered.length, 4, 'all four tools must reach the real registry');
   command({ action: 'set_tool', tool: 'compress', mode: 'direct' });
 
   const before = [...session.surface.nodes];
@@ -607,21 +650,25 @@ await test('the model tool definition is registry-ready for the real tool servic
   // entries with `required: true`) would therefore be accepted and then sent as
   // a malformed schema — the model would see garbage. Check the real projectors.
   const session = buildSession();
-  const { tool, deleteTool, compressTool } = harness(session);
+  const { tool, deleteTool, compressTool, noteTool } = harness(session);
   assert.ok(tool, 'the plugin must register the model-facing tool');
   assert.ok(deleteTool, 'the plugin must register the delete tool');
   assert.ok(compressTool, 'the plugin must register the compress tool');
+  assert.ok(noteTool, 'the plugin must register the notes writing tool');
   assert.equal(tool.def.parameters.type, 'object');
   assert.deepEqual(tool.def.parameters.required, ['action']);
   assert.deepEqual(tool.def.parameters.properties.action.enum, ['list', 'trim']);
   assert.deepEqual(deleteTool.def.parameters.properties.action.enum, ['list', 'delete']);
   assert.deepEqual(compressTool.def.parameters.properties.action.enum, ['list', 'compress']);
+  assert.deepEqual(noteTool.def.parameters.required, ['content']);
+  assert.equal(noteTool.def.parameters.properties.action, undefined);
+  assert.equal(noteTool.def.parameters.properties.trashed, undefined);
 
   if (tools === null) {
     console.log('     (dsh-tools not found: skipped the registry projection check)');
     return;
   }
-  for (const def of [tool.def, deleteTool.def, compressTool.def]) {
+  for (const def of [tool.def, deleteTool.def, compressTool.def, noteTool.def]) {
     tools.assertSupportedJsonSchema(def.parameters);
     tools.assertSupportedJsonSchema(def.output.schema);
     const projected = tools.projectToolSchema(def, true);
@@ -631,7 +678,62 @@ await test('the model tool definition is registry-ready for the real tool servic
   assert.equal(tool.def.name, 'trim_context');
   assert.equal(deleteTool.def.name, 'delete_turn');
   assert.equal(compressTool.def.name, 'compress_turns');
+  assert.equal(noteTool.def.name, 'write_note');
 });
+
+await test('notes: real Session selection feeds runtime context and write_note writes a Markdown file', async () => {
+  const workspace = fs.mkdtempSync(path.join(TEST_HOME_ROOT, 'notes-'));
+  process.env.DSH_HOME = path.join(workspace, 'home');
+  const folder = path.join(workspace, 'notes');
+  fs.mkdirSync(folder, { recursive: true });
+  const session = buildSession();
+  const h = harness(session);
+  assert.ok(h.noteTool, 'write_note must be registered');
+
+  const post = async (name, body = {}) => {
+    const definition = h.routes.get('/api/context-trimmer/notes/' + name);
+    assert.ok(definition, `missing notes route ${name}`);
+    const response = await definition.fetch(new Request('http://notes.test' + definition.path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    }));
+    const payload = await response.json();
+    return { status: response.status, ...payload };
+  };
+
+  const assigned = await post('folder', { path: folder });
+  assert.equal(assigned.ok, true, assigned.error && assigned.error.message);
+  const saved = await post('save', { note: { title: '真实会话便签', kind: 'text', body: '模型需要记住的事实。' } });
+  assert.equal(saved.ok, true, saved.error && saved.error.message);
+  assert.equal(fs.readdirSync(folder).filter((name) => name.endsWith('.md')).length, 1);
+
+  const provider = h.promptContexts.find((entry) => entry.name === 'context-trimmer:notes');
+  assert.ok(provider, 'the notes runtime context must be registered');
+  assert.equal(provider.required, true);
+  assert.equal(provider.interpolate, false);
+  assert.equal(provider.text({ agent: { session } }), '', 'no selection yet');
+  const selected = h.command({ action: 'set_notes', ids: [saved.note.id] });
+  assert.equal(selected.kind, 'success', selected.text);
+  const injected = provider.text({ agent: { session } });
+  assert.match(injected, /真实会话便签/);
+  assert.match(injected, /模型需要记住的事实/);
+  assert.equal(JSON.parse(h.invoke({ action: 'list_json' }).text).noteInjection.ids[0], saved.note.id);
+
+  // The selection event is a normal command/run row; the real restore path accepts it.
+  assert.equal(restoreError([...session.snapshotEvents()]), null);
+
+  h.command({ action: 'set_tool', tool: 'note', mode: 'direct' });
+  const created = await h.noteTool.def.execute({ title: '代理写下的便签', content: '由 write_note 写入。', tags: ['agent'] }, {
+    agent: { session }, signal: new AbortController().signal, callId: 'call-real-note',
+  });
+  assert.match(created.text, /已新建便签/);
+  assert.equal(fs.readdirSync(folder).filter((name) => name.endsWith('.md')).length, 2);
+  assert.match(provider.text({ agent: { session } }), /真实会话便签/, 'write_note must not replace the selected note');
+  assert.doesNotMatch(provider.text({ agent: { session } }), /由 write_note 写入/);
+});
+
+try {
+  fs.rmSync(TEST_HOME_ROOT, { recursive: true, force: true });
+} catch { /* Windows may briefly hold a file from a watcher */ }
 
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 if (results.some((ok) => !ok)) process.exit(1);

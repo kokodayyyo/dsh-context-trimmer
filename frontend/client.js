@@ -1,8 +1,12 @@
 window.__ModuleLoader__.load({
   id: '@local/dsh-context-trimmer',
+  deps: ['./client.notes.js'],
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    // Notes UI lives in its own module/folder. The loader chunk is declared in
+    // `deps`, so it is registered before this factory runs.
+    const notesUi = require('./client.notes.js');
 
     const TAB_ID = '@local/dsh-context-trimmer';
     const TAB_KIND = TAB_ID;
@@ -1063,7 +1067,8 @@ window.__ModuleLoader__.load({
     function useHostTurns(params) {
       const { sessionId, enabled, refreshKey, getWindow, run } = params;
       const [state, setState] = React.useState({
-        status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null, error: '',
+        status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null,
+        noteTool: null, noteInjection: null, error: '',
       });
       const busy = React.useRef(false);
       /** Whether a forced refresh arrived while a load was in flight. */
@@ -1092,7 +1097,8 @@ window.__ModuleLoader__.load({
         // A different session invalidates whatever the previous fetch returns.
         generation.current += 1;
         setState({
-          status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null, error: '',
+          status: 'idle', turns: null, build: null, tool: null, deleteTool: null, compressTool: null,
+          noteTool: null, noteInjection: null, error: '',
         });
       }, [sessionId]);
 
@@ -1122,6 +1128,8 @@ window.__ModuleLoader__.load({
                 tool: cached.tool ?? null,
                 deleteTool: cached.deleteTool ?? null,
                 compressTool: cached.compressTool ?? null,
+                noteTool: cached.noteTool ?? null,
+                noteInjection: cached.noteInjection ?? null,
                 error: '',
               });
             }
@@ -1159,14 +1167,20 @@ window.__ModuleLoader__.load({
           const tool = dump.tool && typeof dump.tool === 'object' ? dump.tool : null;
           const deleteTool = dump.deleteTool && typeof dump.deleteTool === 'object' ? dump.deleteTool : null;
           const compressTool = dump.compressTool && typeof dump.compressTool === 'object' ? dump.compressTool : null;
+          const noteTool = dump.noteTool && typeof dump.noteTool === 'object' ? dump.noteTool : null;
+          const noteInjection = dump.noteInjection && typeof dump.noteInjection === 'object' ? dump.noteInjection : null;
           if (sessionKey) {
             const head = windowTailSeq(getWindowRef.current ? getWindowRef.current() : null);
-            hostTurnCache.set(sessionKey, { head, turns: dump.turns, build, tool, deleteTool, compressTool });
+            hostTurnCache.set(sessionKey, {
+              head, turns: dump.turns, build, tool, deleteTool, compressTool, noteTool, noteInjection,
+            });
             if (hostTurnCache.size > 32) {
               hostTurnCache.delete(hostTurnCache.keys().next().value);
             }
           }
-          setState({ status: 'ready', turns: dump.turns, build, tool, deleteTool, compressTool, error: '' });
+          setState({
+            status: 'ready', turns: dump.turns, build, tool, deleteTool, compressTool, noteTool, noteInjection, error: '',
+          });
         } catch (err) {
           if (live()) setState((prev) => ({ ...prev, status: 'error', error: errText(err) }));
         } finally {
@@ -1429,6 +1443,10 @@ window.__ModuleLoader__.load({
       const compressMode = compressStatus && (compressStatus.mode === 'ask' || compressStatus.mode === 'direct')
         ? compressStatus.mode
         : 'off';
+      const noteStatus = usingHost && host.state.noteTool ? host.state.noteTool : null;
+      const noteMode = noteStatus && (noteStatus.mode === 'ask' || noteStatus.mode === 'direct')
+        ? noteStatus.mode
+        : 'off';
       // The Host dump carries no conversation text on purpose (it is persisted as
       // `command/done.text` in the session log). Previews come from the loaded
       // window, matched by `userSeq`; a row outside the window simply has none.
@@ -1610,14 +1628,18 @@ window.__ModuleLoader__.load({
        * trusting the click.
        */
       async function cycleTool(kind) {
-        const key = kind === 'delete' || kind === 'compress' ? kind : 'trim';
-        const status = key === 'delete' ? deleteStatus : key === 'compress' ? compressStatus : toolStatus;
-        const mode = key === 'delete' ? deleteMode : key === 'compress' ? compressMode : toolMode;
+        const key = kind === 'delete' || kind === 'compress' || kind === 'note' ? kind : 'trim';
+        const status = key === 'delete' ? deleteStatus
+          : key === 'compress' ? compressStatus
+            : key === 'note' ? noteStatus : toolStatus;
+        const mode = key === 'delete' ? deleteMode
+          : key === 'compress' ? compressMode
+            : key === 'note' ? noteMode : toolMode;
         if (busy || !status) return;
         const order = ['off', 'ask', 'direct'];
         const next = order[(order.indexOf(mode) + 1) % order.length];
-        const noun = key === 'delete' ? '删除' : key === 'compress' ? '压缩' : '修剪';
-        const toolName = key === 'delete' ? 'delete_turn' : key === 'compress' ? 'compress_turns' : 'trim_context';
+        const noun = key === 'delete' ? '删除' : key === 'compress' ? '压缩' : key === 'note' ? '写便签' : '修剪';
+        const toolName = key === 'delete' ? 'delete_turn' : key === 'compress' ? 'compress_turns' : key === 'note' ? 'write_note' : 'trim_context';
         setFeedback(null);
         setManual(null);
         setBusy(true);
@@ -1646,7 +1668,9 @@ window.__ModuleLoader__.load({
                   ? '已开启「直接删除」：模型不再询问就删除整轮问答（含你的提问），且不可撤销。'
                   : key === 'compress'
                     ? '已开启「直接压缩」：模型不再询问就用摘要替换所选轮次，且不可撤销。'
-                    : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
+                    : key === 'note'
+                      ? '已开启「直接写便签」：模型不再询问就新建或更新便签文件；不会删除便签，也不会修改注入选择。'
+                      : '已开启「直接修剪」：模型不再询问就写入，且不可撤销。',
           });
           setTick((x) => x + 1);
         } catch (err) {
@@ -1922,6 +1946,21 @@ window.__ModuleLoader__.load({
             onClick: () => setTick((x) => x + 1),
           }, '刷新')
         ),
+        // The notes-selection controls are rendered by the independent notes UI
+        // module; the trimmer only provides the current session and its runner.
+        h(notesUi.NotesInjectSection, {
+          key: 'notes-inject',
+          ctx,
+          sessionId,
+          host: host.state,
+          usingHost,
+          run,
+          busy,
+          onChanged: () => setTick((x) => x + 1),
+          onCycleNoteTool: () => cycleTool('note'),
+          noteStatus,
+          noteMode,
+        }),
         usingHost
           ? null
           : h('div', { style: S.note },
@@ -2116,6 +2155,14 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         pluginCtx = ctx;
         const disposers = [];
+
+        // The notes page and folder UI are registered by their own frontend
+        // module; failures there must not take the trimmer panel down.
+        try {
+          disposers.push(notesUi.registerNotesUi(ctx));
+        } catch (err) {
+          if (typeof console !== 'undefined') console.error('[context-trimmer] notes UI registration failed:', err);
+        }
 
         disposers.push(
           ctx.inject(['sidebarRight', 'sidebarRightTabs'], (sub) => {

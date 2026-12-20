@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-context-trimmer",
-  "version": "2.6.1",
-  "description": "Context Trimmer for DSH: View and manually trim intermediate tool calls and turns from conversation context.",
+  "version": "2.7.0",
+  "description": "Context Trimmer for DSH: trim conversation context and keep folder-backed Markdown sticky notes as forced per-session context.",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,13 +12,14 @@
   },
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js",
+    "./client": "./frontend/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
-    "client.js",
+    "notes/*.js",
+    "frontend/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg"
@@ -35,5 +36,9 @@
         "@deepseek-ai/dsh-client-ui-sidebar-right"
       ]
     }
+  },
+  "dependencies": {
+    "js-yaml": "^5.6.1",
+    "zod": "^4.6.7"
   }
 }

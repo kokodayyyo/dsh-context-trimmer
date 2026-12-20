@@ -7,8 +7,9 @@
 - 面板的每个按钮都由 **Host 亲自预判**；不可能点的按钮会禁用并在 tooltip 里说明原因。
 - 支持 fork / 子会话，也支持「刚被自动压缩过」的会话。
 - 2.3 起可以选择让**模型自己**做「只留问答」；2.4 起带确认卡片（三档：关 / 需确认 / 直接）；2.5 起「删除整轮」也按同样方式开放给模型；2.6 起「范围压缩为摘要」是第三个独立工具和第三个独立开关。
+- 2.7 起新增独立「便签」：指定一个文件夹后，以 Markdown 文件保存便签，支持垃圾桶；每个会话可选 1–5 个便签强制注入每轮上下文（fork 继承）；第四个模型工具 `write_note` 可新建/更新便签，但没有删除工具。
 
-当前版本 `2.6.1`，Host 构建号 `b30-dsh-030`。
+当前版本 `2.7.0`，Host 构建号 `b31-notes-030`。
 
 ---
 
@@ -24,14 +25,16 @@
 
 要求 **DSH ≥ 0.3.0-rc.1**（`engines.dsh` 同此写法）：本插件依赖 `session.append(events[])` 的原子批写、`compaction/start|summary|end` + `compact-checkpoint` 契约，以及 0.3 才有的**按 agent 工具限制**（`agent.ctx.tools.restrict`）。0.2 没有最后这条，开关会失效——`engines.dsh` 会把这种情况挡在启动阶段。
 
-实测版本：**0.3.0-rc.1**（`dsh` / `dsh-tools` / `dsh-session` / `dsh-session-store` / `dsh-session-format-v3-to-v4` 均为该版本；两套测试都跑在这份安装上）。换版本后请重跑 `test-real.mjs`——它校验的是「本机这一份」而不是某个通用契约。
+实测版本：**0.3.0-rc.4**（`dsh` / `dsh-tools` / `dsh-session` / `dsh-session-store` / `dsh-session-format-v3-to-v4` 均为该版本；两套测试都跑在这份安装上）。换版本后请重跑 `test-real.mjs`——它校验的是「本机这一份」而不是某个通用契约。
 
 > `engines.dsh` 写的是 `>=0.3.0-rc.1`：semver 规则下 `>=0.3.0` **不**匹配 `0.3.0-rc.1`（rc 比正式版低），所以不能用前者。将来出现新的预发布线（例如 `0.4.0-rc.1`）时需要同步上调这个范围。
 
 | 文件 | 作用 |
 | --- | --- |
-| `index.js` | Host 半部分：注册 `/trim_context`，写 surface 压缩事务 |
-| `client.js` | Web 半部分：右侧栏面板、输入框按钮、降级面板、命令卡 |
+| `index.js` | Host 入口：注册 `/trim_context`，写 surface 压缩事务，并接线便签工具/命令 |
+| `notes/*.js` | 便签 Host：Markdown 存储、frontmatter、会话选中 projection、运行时注入、HTTP API、写便签逻辑 |
+| `frontend/client.js` | Web 入口：右侧栏修剪器、输入框按钮、降级面板、命令卡；加载便签 chunk |
+| `frontend/client.notes.js` | Web 独立便签模块：全局便签页（含文件夹/垃圾桶）、会话注入选择区、模型便签开关 |
 | `cordis.patch.yml` | 启动时把插件插入插件树（`dsh.bundle.patch`） |
 | `locale/zh.json`、`locale/en.json` | 插件元数据 |
 
@@ -39,8 +42,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b30-dsh-030`
-2. 面板头部徽章 → `全量 · b30-dsh-030`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b31-notes-030`
+2. 面板头部徽章 → `全量 · b31-notes-030`
 
 ---
 
@@ -185,7 +188,7 @@
 - `profile` 区分探索型与落地型；`wrote` 是「结论已经外部化」的最强信号（只对 `write`/`edit` 这类工具生效，最多 6 条、只留末两段路径，`bash` 是已知盲区）；
 - `chars` 是低成本体量代理；**精确 token 只在提议/`dryRun` 时计算**，避免每次 `list` 都给几十轮定价；
 - `trim` / `delete` 支持 `turns: [1,2]` 一次确认、逐条执行；`compress` 接受 `from`、`to`、`summary`（区间两端都算；`from === to` 允许）；`dryRun: true` 只返回计划不弹窗。
-- 三个工具各自 `list` 自己那份：`trim_context` 返回 `trimmable`，`delete_turn` 返回 `deletable`，`compress_turns` 返回 `compressible`，互不依赖对方的开关。
+- 三个上下文工具各自 `list` 自己那份：`trim_context` 返回 `trimmable`，`delete_turn` 返回 `deletable`，`compress_turns` 返回 `compressible`，互不依赖对方的开关；第四个工具 `write_note` 只做便签新建/更新，没有 `list`/删除动作。
 
 `strip_injected` 仍是**面板专属**：清掉持久注入可能永久移除本会话的说明，那是对「环境」的决定，不是对「上下文体积」的决定。开关本身是命令，模型无法调用命令，所以它不能给自己授权。
 
@@ -202,6 +205,8 @@
 /trim_context {"action":"set_tool","tool":"trim","mode":"ask"}          ← 模型修剪开关
 /trim_context {"action":"set_tool","tool":"delete","mode":"ask"}        ← 模型删除开关
 /trim_context {"action":"set_tool","tool":"compress","mode":"ask"}      ← 模型压缩开关
+/trim_context {"action":"set_tool","tool":"note","mode":"ask"}          ← 模型写便签开关
+/trim_context {"action":"set_notes","ids":["n-…"]}                      ← 当前会话的注入便签（最多 5 个；[] 清空）
 /trim_context {"action":"set_tool","mode":"ask"}                        ← 省略 tool 即修剪（旧写法）
 /trim_context {"action":"set_tool","enabled":true}                      ← 更旧的写法，等同修剪 mode:"ask"
 /trim_context {"action":"repair"}                                       ← 闭合本插件遗留的未闭合事务
@@ -209,6 +214,44 @@
 ```
 
 定位一轮：`label`（面板编号）→ `userSeq`（提问的日志序号，最稳）→ `startSeq`。三者**精确匹配**：给了 `userSeq` 却对不上（例如压缩后过期）会直接报「请刷新」，不会退化成猜。
+
+---
+
+## 便签（2.7 起）
+
+### 先指定文件夹
+
+左侧栏新增「便签」入口，打开一个独立的固定便签页（卡片网格，不做自由拖拽/旋转）。
+
+- **使用前必须先指定一个文件夹**；未指定时不能新建/编辑便签，注入为空，模型写便签也会被拒绝。
+- 每个便签是文件夹内的一个 `.md` 文件，带 frontmatter（id、标题、颜色、状态、标签、置顶、垃圾桶状态等）；正文是 Markdown，清单/代码/引用都是 Markdown 原文，不另存 JSON 数据库。
+- 只管理带 `dsh_note: 1` 标记的 Markdown；文件夹里的其他 `.md` 不会被改动。损坏的受管文件会报在页面上，不会被覆盖。
+- 支持 6 种颜色、文本/清单/代码/引用、待办/已完成、置顶、标签、搜索、居中编辑弹窗。
+- 文件夹可在便签页的「更换文件夹」里修改；也可使用 DSH 自带的目录选择器，或直接输入绝对路径。
+
+### 垃圾桶
+
+- 便签页的「删除」只把便签**移入垃圾桶**（在 Markdown frontmatter 中标记 `trashed: true`），文件仍在原文件夹，不丢数据。
+- 打开「垃圾桶」视图可以逐项**恢复**，或**彻底删除**；彻底删除会二次确认，然后真正删除对应 `.md`。
+- 垃圾桶中的便签不参与上下文注入，也不能编辑；恢复后如果仍在该会话的选中集合里，注入自动恢复。
+- **模型没有删除、恢复或彻底删除工具**；垃圾桶只由用户在便签页操作。
+
+### 每会话强制注入
+
+- 在会话右侧栏的「上下文修剪器」里有独立的 **「便签注入」** 区域：每个会话各自选择最多 5 个便签（0 个 = 不注入）；选择只写进该会话自己的 `command/run`，不写便签正文。
+- 选中的便签会通过 DSH 运行时上下文（`systemPrompt.context`，`required: true`）在每轮模型请求中强制注入；用户取消选择、便签进入垃圾桶或文件缺失时不会注入。
+- **fork 继承选中集合**：fork 时子会话会拿到父会话当时选中的便签；此后父子各自修改互不影响。
+- 选中 ID 记录在会话日志里，因此重启/恢复后仍保留；缺失或垃圾桶中的 ID 会在注入时跳过，并可在右侧栏「便签注入」中移除。
+- 便签正文被编辑（含外部编辑器修改）后，下一次模型请求使用新正文。
+
+### 模型写便签（第四个三档开关）
+
+- 新工具 `write_note`：只能新建或更新便签（Markdown），**没有删除/归档/恢复/彻底删除动作**，也不能改文件夹或注入选中；写入的便签不会自动成为注入便签。
+- 开关在右侧栏「便签注入」区域：`模型便签 · 关 / 需确认 / 直接`，默认关。
+- 关：模型看不到 `write_note`；需确认：写入前弹出「确认写便签」卡片（展示标题、正文预览、理由），取消或输入意见不写；直接：直接写文件。
+- 写开关按会话存放在自己的日志里，**fork 不继承**（和修剪/删除/压缩开关的权限规则一致；选中集合才继承）。
+- 垃圾桶中的便签不能用 `write_note` 更新，需先在便签页恢复。
+- 没有删除工具并不等于对文件绝对保护：如果 agent 同时拥有普通 shell/文件工具，仍可能接触该文件夹。
 
 ---
 
@@ -290,17 +333,17 @@ compaction/end      { compactionId, turn }
 
 | 现象 | 处理 |
 | --- | --- |
-| 头部显示 `本地` / `窗口内` 而不是 `全量 · b27-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
+| 头部显示 `本地` / `窗口内` 而不是 `全量 · b31-…` | Host 没返回轮次：确认 Host 半部分已加载，点「刷新」 |
 | 警告「命令已发送，但…上下文表面没有变化」 | 看它下面有没有「Host 拒绝了本次操作：…」，那才是真实原因 |
 | 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b30-dsh-030` | 对应的半部分还是旧代码：重装并重启 |
+| 头部的 build 号不是 `b31-notes-030` | 对应的半部分还是旧代码：重装并重启 |
 | 只有「模型修剪」按钮、没有「模型删除 / 模型压缩」按钮 | 客户端是新的但 Host 是旧的（`list_json` 里没有 `deleteTool` / `compressTool`）：重启 DSH |
 | 模型删除按钮一直显示「关」 | 删除开关和修剪开关是**两个**开关；确认你点的是右边的那个 |
 | 模型说没有 `delete_turn` 工具 | 删除开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
 | 模型说没有 `compress_turns` 工具 | 压缩开关在「关」，或这是另一个会话，或 fork（fork 从关开始） |
-| 开关一直显示「关」 | 开关状态读的是 Host 的 `list_json`；先确认头部是 `全量 · b27-…`，再点「刷新」 |
+| 开关一直显示「关」 | 开关状态读的是 Host 的 `list_json`；先确认头部是 `全量 · b31-…`，再点「刷新」 |
 | 模型说没有 `trim_context` 工具 | 开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
 | 模型提议修剪但没弹卡片 | 没有客户端接收提问（会明确报错），或在子代理里调用 |
 | 卡片一直挡着输入区 | 10 分钟会自动放弃；也可以点「取消」 |
@@ -311,12 +354,20 @@ compaction/end      { compactionId, turn }
 ## 开发
 
 ```
-index.js             Host：命令注册、表面折叠、压缩事务、动作预判
-client.js            Web：面板、slot 注册、Host 往返、命令卡
-test-synthetic.mjs   合成会话 + surface/compaction 不变量复刻
-cordis.patch.yml     插件插入补丁
-locale/*.json        元数据
+index.js                  Host 入口：命令、表面折叠、压缩事务、动作预判、便签接线
+notes/markdown.js         Markdown frontmatter 解析/序列化
+notes/store.js            便签文件夹、缓存/监听、垃圾桶、原子写
+notes/selection.js        会话选中日志解析、session projection、fallback 扫描
+notes/host.js             HTTP API、运行时注入、projection/路由接线
+frontend/client.js        Web 入口：右侧栏修剪器、slot 注册、加载便签 chunk
+frontend/client.notes.js  Web 独立便签模块：全局便签页、垃圾桶、会话注入区
+test-synthetic.mjs        合成会话 + notes/selection/tool + loader 测试
+test-real.mjs             真实 DSH 模块/真实 Session 回归
+cordis.patch.yml          插件插入补丁
+locale/*.json             元数据
 ```
+
+前端已拆到独立 `frontend/`：`frontend/client.js` 是 DSH client 入口（`dsh.client` 指向它），`frontend/client.notes.js` 是同目录的包内 chunk（入口 `deps: ['./client.notes.js']`），便签 UI 不混入修剪器源码。便签 Host 逻辑在 `notes/`，`index.js` 只保留命令/工具掩码接线。运行时依赖为 `js-yaml`、`zod`。
 
 ### 测试
 
@@ -328,9 +379,9 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 两套测试各有分工，不要用一个代替另一个：
 
-- **`test-synthetic.mjs`（88 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、范围压缩与标签保持、planner 与面板一致、批写原子性、三个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。它还带一个 `assertRestorable()`，把**恢复时**的规则（括号、owner、精确切片、成功 end 前必须有 summary）复刻出来，成功路径都会跑一遍。
+- **`test-synthetic.mjs`（93 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、范围压缩与标签保持、planner 与面板一致、批写原子性、四个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。便签用例覆盖文件夹前置条件、Markdown frontmatter/垃圾桶/彻底删除/外部编辑、选中上限与注入文本、fork 继承与父子隔离、`write_note` 的 ask/direct/取消/反馈、以及独立 chunk 的加载交接。它还带一个 `assertRestorable()`，把**恢复时**的规则复刻出来，成功路径都会跑一遍。
   **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
-- **`test-real.mjs`（12 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-store`、`dsh-session-data`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`（0.2 上自动退回 `Session.create`，0.3 上用 `Session.fromData`），用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中四例专属于模型工具：**在模型的一步中间写检查点**（修剪、删除、压缩各一例），以及**三个工具定义都能通过真实注册表的 schema 校验**（`assertSupportedJsonSchema` + `projectToolSchema`）。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。
+- **`test-real.mjs`（13 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-store`、`dsh-session-data`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`（0.2 上自动退回 `Session.create`，0.3 上用 `Session.fromData`），用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中五例涉及模型工具/便签：**在模型的一步中间写检查点**（修剪、删除、压缩各一例）、**四个工具定义都能通过真实注册表的 schema 校验**，以及**真实 Session 的便签选中进入运行时上下文、`write_note` 写 Markdown 文件**。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。真实便签测试不接触用户的 `~/.dsh`：测试进程把 `DSH_HOME` 指向临时目录。
 
 首选的 `DSH_MODULES` 来源就是**安装目录里的那一份**——Desktop 的包在 `app.asar` 内，普通 `node` 读不了，用运行时的 Electron 跑：
 
@@ -355,10 +406,10 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 
 | 半部分 | 依赖 | 注册 |
 | --- | --- | --- |
-| Host | `commands`、`sessions`（`tools` 可选：不在时只注册命令；`userQuestions` 可选：不在时「需确认」档会拒绝写入；`tokenMeter` 可选，经 `ctx.get`） | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}`；`ctx.inject(['tools'], …)` 里 `tools.register(tool)` **三次**（`trim_context` / `delete_turn` / `compress_turns`）；0.3 起开关通过 `agent.ctx.tools.restrict({ deny: [...] })` 掩码实现（0.3 已删除 `register` 的 `{ when }` 选项） |
-| Web | `slots`、`remote` | `sidebar.right.pane.tab` / `.title`、`conversation.input.right`、`conversation.composer.dock`、`conversation.chat.commandview`，以及 `ctx.inject(['sidebarRight','sidebarRightTabs'])` |
+| Host | `commands`、`sessions`；可选注入 `tools`、`systemPrompt`、`sessionProjections`、`connection`，经 `ctx.get` 使用 `userQuestions` / `tokenMeter`；`userQuestions` 不在时「需确认」档拒绝写入 | `commands.register({name:'trim_context', handler})`，返回 `{kind:'success'|'error', text}`；`ctx.inject(['tools'], …)` 注册 `trim_context` / `delete_turn` / `compress_turns` / `write_note` 四个工具；0.3 起开关通过 `agent.ctx.tools.restrict({ deny: [...] })` 掩码实现。便签额外注册 `systemPrompt.context`（name `context-trimmer:notes`，order 300，`required:true`，`interpolate:false`）、`sessionProjections` 单元 `contextTrimmerNoteSelection`（fallback 为完整日志增量扫描）、以及 `/api/context-trimmer/notes/*` 的 `connection.fetch.register` 路由 |
+| Web | `slots`、`remote` | 修剪器：`sidebar.right.pane.tab` / `.title`、`conversation.input.right`、`conversation.composer.dock`、`conversation.chat.commandview`，`ctx.inject(['sidebarRight','sidebarRightTabs'])`；便签：`sidebar.panellist`（id `context-trimmer-notes`）、`main`（同 key）；两者通过包内 chunk `./client.notes.js` 解耦 |
 
-改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是四条事件的一次批写**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。
+改这个插件时最容易踩的三个坑：**范围必须用表面下标**、**写入必须是四条事件的一次批写**、**不属于本轮的表面节点不能借 `pending` 混进下一轮**。便签额外两条：**选中集合必须读取包含 fork 继承前缀的完整事件（不能用 `ownEvents`）**、**注入 provider 是同步的，磁盘读取只能进缓存/响应式刷新，不能放进 `text` 回调**。
 
 ---
 
@@ -370,13 +421,17 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - 折叠后不会立刻重算上下文占用，需等下一次发送。
 - **面板数据通道**：每次刷新仍会通过 `command/done` 的文本携带一次结构化行数据（不含对话正文；1000 轮约 200KB），因而会写进会话日志。彻底的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
 - 面板里的问答预览来自**已加载的窗口**；窗口之外的轮次只显示结构性信息（轮次号、工具调用数、注入条数）。这是为了避免把对话正文复制进命令日志。
-- **模型可修剪 / 可删除 / 可压缩**各自打开后，每次请求多约 400 token 的工具 schema；关掉即消失（三个都关则零）。
+- **模型可修剪 / 可删除 / 可压缩 / 可写便签**各自打开后，每次请求多约 400 token 的工具 schema；关掉即消失（四个都关则零）。
 - 确认卡片是 DSH 的问题卡，不是浮层模态框；等待期间该工具调用处于「未返回」状态（实测：此时杀掉进程，会话仍能正常恢复）。
 - 子代理里无法弹确认卡片（平台限制），只能改用「直接」档或用面板。
 - 模型只能操作**已结束**的轮次；它看不到问答正文之外的任何内容，也看不到轮次目录以外的历史。
-- 模型删除拿走的是**整轮问答**（含用户的提问），只留一行占位；这是三个模型工具里更不可逆的那个，所以直接档配色是红的，确认卡片的措辞也单独写。
+- 模型删除拿走的是**整轮问答**（含用户的提问），只留一行占位；这是模型上下文工具里更不可逆的那个，所以直接档配色是红的，确认卡片的措辞也单独写。
 - 压缩生成的摘要行是**惰性行**：它只用于展示，不能再被修剪、删除或再次压缩（原文仍完整留在日志里）。范围压缩本身也**不可撤销**。
 - 范围压缩的摘要由模型或用户填写；代码只生成范围前缀并校验非空/长度/必须缩短，不保证摘要的语义质量，因此**确认卡片会完整展示摘要**，`ask` 档建议保持开启。
 - 确认卡片的**超时分支没有单元测试**（需要假计时器），只做过人工验证。
-- 文件体量：`index.js` ~2930 行、`client.js` ~2320 行。拆分（`surface` / `compaction` / `actions` / `command`、`turns` / `host-turns` / `view`）需要先确认这个 loader 的多模块 bundle 行为，未在真实 GUI 验证前不做。
+- 便签正文上限为 8000 字符，单个便签文件由插件按 frontmatter + Markdown 管理；外部编辑器修改会在下次列表刷新（或文件监听触发时）生效，不会静默覆盖未管理的 Markdown。
+- 注入的便签是 DSH 运行时上下文的 user 快照（`<system-reminder>`），不是 system prompt section；用「清持久注入」清掉后，下一次模型组装仍会重新生成（符合强制注入）。
+- 便签选择集合存会话日志、按会话独立；fork 继承，但模型写便签的三档开关不继承。外部编辑器修改 Markdown 时请保留 `dsh_note: 1` 和合法 frontmatter。
+- `systemPrompt.context` 回调是同步的，Host 从内存缓存读取便签；文件夹扫描与文件写入异步串行化。
+- 前端便签页在独立 `frontend/client.notes.js` chunk；Host 便签代码在 `notes/`。当前 Client 入口 `frontend/client.js` 与便签 chunk 均通过包内 `exports`/`deps` 加载（不是打包器产物）。
 - 压缩事务要求写入时**没有其他未闭合的压缩事务**；正在自动压缩时请稍后重试或用 `repair`。
