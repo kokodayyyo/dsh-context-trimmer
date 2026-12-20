@@ -1,0 +1,170 @@
+# 维护与更新指南 · dsh-context-trimmer
+
+本文给维护者（包括接手的 Agent）使用，记录**怎么改、怎么测、怎么发版、怎么应对 DSH 升级、怎么维护插件市场条目**。安装、使用、界面说明和已知限制仍以 [README.md](README.md) 为准。
+
+## 0. 当前基线
+
+2026-12-20 的基线：
+
+| 项目 | 值 |
+| --- | --- |
+| npm 包名 | `@local/dsh-context-trimmer`（仅供本地 `link:`，未发布 npm） |
+| 版本 | `2.6.1` |
+| Host 构建号 | `b30-dsh-030`（`index.js` 的 `HOST_BUILD`） |
+| 实测 DSH | `0.3.0-rc.1` |
+| `engines.dsh` | `>=0.3.0-rc.1` |
+| 仓库 | https://github.com/kokodayyyo/dsh-context-trimmer，分支 `main` |
+| 测试 | 合成 `88/88`，真实模块 `12/12` |
+
+改代码后至少检查：`package.json` 的 `version`、`index.js` 的 `HOST_BUILD`（只在 Host 行为/输出有变化时上调）、`README.md` 里的版本号 / 构建号 / 用例数。
+
+## 1. 文件地图
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.js` | Host：`/trim_context` 命令、轮次识别、`trim_context` / `delete_turn` / `compress_turns` 三个模型工具、三档开关、确认卡片、表面 replacement 写入 |
+| `client.js` | Web：右侧栏面板、输入框按钮、降级面板、三个开关、压缩建议输入框、确认卡片接入 |
+| `cordis.patch.yml` | 把插件插入 DSH 插件树；必须位于仓库根目录 |
+| `package.json` | bundle/client 声明、exports、`files`、版本与 `engines.dsh` |
+| `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量测试；自带恢复规则复刻 |
+| `test-real.mjs` | 用本机真实 DSH 模块加载插件并校验真实撤销/恢复路径 |
+| `locale/zh.json`、`locale/en.json` | 插件元数据；中文名目前在 `locale/zh.json` 的 `meta.title`（「会话上下文裁剪器」） |
+| `README.md` | 用户文档 |
+| `MAINTENANCE.md` | 本文件 |
+
+当前 DSH profile 用 `link:` 把本仓库接到 `desktop` profile（目录 `C:\Users\YJC\.dsh\profiles\desktop`）；仓库本身没有构建步骤和运行时依赖。
+
+## 2. 本地加载与改动生效
+
+1. 修改源文件后先做语法检查和两套测试（见下一节）。
+2. **改 Host**（`index.js`、`package.json`、`cordis.patch.yml` 等）：在 DSH 中重启进程；Host 只在启动时加载。
+3. **只改 Client**（`client.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。
+4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b30-dsh-030`）。
+5. 开关状态存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。
+
+> Windows 上编辑含中文的 Markdown/源码时请保持 UTF-8。不要用 PowerShell 文本重定向（`>`、`Out-File` 等）做中文内容的往返覆盖，本机曾因此把 README 写成乱码。
+
+## 3. 必跑测试
+
+在仓库根目录执行：
+
+```powershell
+node --check index.js
+node --check client.js
+node test-synthetic.mjs
+```
+
+真实模块测试需要 DSH 的 Electron 运行时和 asar 内的模块目录：
+
+```powershell
+$env:ELECTRON_RUN_AS_NODE = '1'
+$env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
+& 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
+```
+
+当前期望输出为 `88/88 passed` 与 `12/12 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。
+
+可选：`TRIMMER_LOG=<session.v4.jsonl.zstd> npm test` 可额外回放一份真实会话并执行一次修剪。
+
+- `test-synthetic.mjs` 证明插件自身逻辑自洽、写入前后不变量成立，但不能证明写入当前 DSH 合法。
+- `test-real.mjs` 用安装的 DSH 模块证明真实注册、真实 `Session` 写入和真实的 v4 restore 接受。DSH 升级后必须重跑这一套。
+- 新增或调整行为时同步补测试；用例数变化后更新 README 的描述，避免文档和输出脱节。
+
+### 重启后的最小人工冒烟
+
+1. Host 构建号正确。
+2. 面板能打开，三档开关齐全；三档只在 `关 → 需确认 → 直接` 间循环。
+3. 打开一个模型工具的「需确认」，让模型提出一次操作，确认输入区出现卡片；点取消不写入，再测确认写入。
+4. 「压缩建议…」输入 `x-y` 后发送，模型收到普通用户消息并回复摘要建议；这个按钮本身不应写会话。
+5. 做真实写入后，列表行状态和后续轮次号正常，日志里出现本插件的 `trimmer.mode`（`trim` / `remove` / `compress`）。
+
+演示时尽量不要在真实会话里使用「直接」档；`ask` 档足以覆盖确认卡片路径。
+
+## 4. 改代码时不能破坏的约束
+
+- **坐标只用表面下标**：范围从 `session.surface.nodes` 计算，只在两端换回 `seq`；`shadowedSeqs` 是切片。
+- **一次事务四事件原子批**：`compaction/start → summary → checkpoint → end` 必须在一次 `session.append([...])` 里；任一成员被拒都不能留下半截日志。
+- **`compaction/start.turn` 是写入时打开轮的归属**，不是被修剪的轮次；空闲时是 `null`。
+- **外部 `compact-checkpoint` 是边界**：不能被并进下一轮、不能再次压缩；压缩后的范围行是惰性行。
+- **修剪不能拆散 `tool-call` / `tool/result`**；进行中的轮次、仍有未返回工具调用的轮次、跨提问的扩张都要拒绝。
+- **模型工具的可见性是 0.3 的 per-agent 掩码**：`tools.register(tool)` 只注册一次，`agent.ctx.tools.restrict({ deny: [...] })` 负责隐藏；`agent/created`、`agent/disposed` 与 `set_tool` 命令触发重算。重算必须先撤旧掩码再挂新掩码，避免 deny 交集叠加。
+- **模式复查留在 execute 中**：防止开关翻转前已发出的调用绕过权限。
+- **模型保留窗口只看表面轮次标签**：`lastTurnLabel` 不能混入 `openTurnNumber`（agent loop 的计数可以远大于表面轮次号；混用会让最近 2 轮保护失效，已有回归测试覆盖）。
+- **压缩规则**：`from`、`to` 是轮次标签端点；检查点正文 = 代码生成的范围前缀 + 模型/用户摘要；摘要必须非空、≤ 4000 字且最终替换内容严格短于原文。模型写入时 `summary.trimmer` 记录 `labelEnd`、`endUserSeq` 等字段，后续轮次标签保持不变。
+- **0.3 API 差异**：`Session` 从 `dsh-session-store` 取得，测试用 `Session.fromData(...)`；真实注册测试还会断言工具 schema 能通过 `assertSupportedJsonSchema` / `projectToolSchema`。
+- **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文。
+- **「压缩建议…」只发普通用户消息**：通过 Client 会话服务 `session.prompt([...], 'queue')` 发给模型，不会直接写压缩事务。旧的手选起止轮次 + 手填摘要面板流程已移除；手动写入仍可用 `/trim_context` 命令。
+- **`strip_injected` 是面板专属**：模型工具不暴露它；持久注入清除前需要确认。
+
+## 5. 更新插件版本
+
+1. 按改动范围定版本号（当前是 `2.6.1`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
+2. 改 `package.json` 的 `version`。
+3. 如果改了 Host 行为、命令输出或客户端依赖的字段，上调 `index.js` 的 `HOST_BUILD`，并同步更新 `README.md` 的版本、构建号和排查表里的 build 示例。
+4. 更新 README 中受影响的按钮说明、测试用例数、限制清单；不要留下旧按钮旧行为。
+5. 新增运行时文件时，同时检查 `package.json` 的 `files`（以及必要的 `exports`）；否则安装包和 GitHub 源码加载都可能缺文件。
+6. 跑完第 3 节的两套测试和重启人工冒烟。
+7. 提交并推送 `main`；提交信息首行用中文「动词 + 对象」。如需发 GitHub Release，写清版本和适配的 DSH 版本；如附带预构建包，再更新市场条目的 `tarball` 字段。
+
+## 6. DSH 升级时
+
+- 先升级本机 DSH，再跑两套测试；真实模块测试失败时优先看 DSH 包导出的 API 有没有变（典型位置：`tools.register`、`agent.ctx.tools.restrict`、`Session.fromData`、`dsh-session-format-v3-to-v4` 的恢复规则）。
+- `engines.dsh` 必须覆盖正在运行的版本：预发布线用 `>=0.3.0-rc.1` 这种写法；`>=0.3.0` 在 semver 下**不匹配** `0.3.0-rc.1`。出现新预发布线（如 `0.4.0-rc.1`）时按实际兼容范围上调，不要直接去掉预发布标记。
+- 每次升级后上调（或确认）`HOST_BUILD`，更新 README 的实测版本、构建号和相关 API 说明。
+- 人工确认：重启后构建号正确；新会话中工具开关掩码生效（开/关后下一次模型请求的 `request/header` 工具列表中相应工具出现/消失）；确认卡片仍能弹出；真实写入后会话仍可恢复。
+- 若 DSH 删除或改了 `{ when }` 之类的注册选项，按第 4 节的掩码方案处理，不要把工具无条件注册后只靠 `execute` 拒绝。
+
+## 7. DSH 插件市场（awesome-dsh-plugin / dsh-market）
+
+**唯一收录路径**是向 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 提 PR；`dsh-market` 只读取它的 catalog，不接收插件条目的 PR。
+
+### 已做的第一次投稿
+
+- 仓库 topic：`dsh-plugin`（已确认添加）。
+- Fork：`kokodayyyo/awesome-dsh-plugin`。
+- 分支：`add-kokodayyyo-dsh-context-trimmer`。
+- 条目文件：`data/plugins/kokodayyyo__dsh-context-trimmer.yml`，仅新增该文件，未改生成的 README。
+- 收录 PR：[#24898](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/24898)。截至本文件编写时 PR open、可合并，CI `check` 仍在排队；最终状态看 GitHub 页面。
+
+当前条目内容（供以后修改对照）：
+
+```yaml
+url: https://github.com/kokodayyyo/dsh-context-trimmer
+name: kokodayyyo/dsh-context-trimmer
+category: session
+description:
+  en: 'Per-turn context editing for DSH sessions: remove intermediate tool calls from a turn, delete whole question-answer turns, or replace a contiguous range of turns with a summary. Optional model tools for the same actions are gated by per-session switches and can require user confirmation before writing.'
+  zh: '为 DSH 会话按轮次修剪模型可见的上下文：可移除某一轮中间的工具调用、删除整轮问答，或把连续若干轮替换为一段摘要。对应的模型工具可分别开启，开关按会话生效，并支持写入前弹出确认卡片。'
+```
+
+### 提交与维护规则
+
+- `name` 字段必须保持 `owner/repo`（这里是 `kokodayyyo/dsh-context-trimmer`）。**中文名不能放进 `name`**；当前中文名「会话上下文裁剪器」在 `locale/zh.json` 的 `meta.title`，也可以出现在 README / `description.zh`。`icon.svg` 不能作为市场 `icon`（市场只要 GitHub 托管的 PNG/JPG/JPEG/WebP）。
+- 新投稿必须满足：仓库 `package.json` 声明 `dsh.bundle` 并在根目录有匹配的 `cordis.patch.yml`；仓库创建满 1 天；公开且有真实可运行代码；GitHub topic 加 `dsh-plugin`。目录列表 PR 只改自己的 `data/plugins/<owner>__<repo>.yml`，**不要手改 README**，每个 PR 最多 3 条。
+- 普通代码更新不需要重新提目录 PR；市场条目会跟随仓库。只有改条目字段（描述、分类、`icon`、`tarball`）时才更新该 YAML，并确保只改自己的条目。
+- **当前没有 npm 包，也没有 GitHub Release 附件**：包名是 `@local/...` 且 `private: true`，市场会回退到 GitHub 源码安装（`dsh plugin --profile web add github:kokodayyyo/dsh-context-trimmer`）。收录不受影响；若要发布 npm，需要改成公开包名、去掉 `private`、补 `repository`，确认 registry 的 `latest` 和 tarball 可下载；也可以把版本化 `.tgz` 挂到 GitHub Release，在条目里加 `tarball: https://github.com/kokodayyyo/dsh-context-trimmer/releases/download/<tag>/<file>.tgz`。
+- 可选增强：把 GitHub 托管的位图放到 `assets/icon-180.png` 并在条目加 `icon:`；在仓库根放 `screenshots.json`（1–8 张图片路径）控制市场截图；补 GitHub 仓库描述 / license。
+- 投稿 CI 失败时，在同一 fork 分支推修复后重跑即可；不要另开 PR，也不要手动改生成的两个 README。PR 合并后 workflow 自动重建 catalog；dsh-market 读取同一份清单，通常数小时到一天内可见。
+
+## 8. 发布前检查清单
+
+- [ ] `git status` 清楚，确认只包含本次改动
+- [ ] `node --check`、合成测试、真实模块测试全部通过
+- [ ] `package.json` 版本、`HOST_BUILD`、README 版本 / 构建号 / 用例数已同步
+- [ ] 新增运行时文件已加入 `files` / `exports`
+- [ ] 重启 DSH 做最小冒烟，构建号与开关行为正常
+- [ ] 没有在真实会话里误用「直接」档做演示
+- [ ] 需要时更新市场条目的 `icon` / `screenshots.json` / `tarball` / 描述
+- [ ] 提交并推送 `main`；需要时创建 GitHub Release
+
+## 9. 排查入口
+
+先看 [README.md](README.md) 的「排查」表，再按下面的方向定位：
+
+- **面板显示 `本地` / `窗口内`，或构建号不是当前值**：Host 半部分没加载或版本不一致；重启 DSH，确认 `/trim_context {"action":"build"}` 与面板一致。
+- **模型看不到某个工具**：该工具开关为「关」、不是当前会话、或是 fork（fork 从关开始）；「下一次模型请求生效」。`request/header` 的工具列表可以核对是否真的下发了工具。
+- **模型工具能调但面板开关不显示**：Host/Client 版本不一致，看 `list_json` 是否包含 `deleteTool` / `compressTool`。
+- **确认卡片没出现**：开关不在 `ask` 档、没有客户端接收提问，或调用发生在子代理里；子代理只能用「直接」档或改用面板。
+- **压缩建议按钮没反应/没发送**：先看面板的错误提示；它依赖 Client 的 `sessions` 服务。它不会直接写入，写入仍看模型是否调用 `compress_turns` 且用户是否在卡片上确认。
+- **写入后表面没变**：查看 Host 拒绝原因；确认没有未闭合的 compaction 事务。旧版本留下的 `trim_context` 事务可用 `/trim_context {"action":"repair"}` 收尾。
+- **市场 PR 的 CI 长期 queued**：首次向该仓库投稿时 GitHub 可能要求维护者批准 workflow；等维护者批准/审核，不要反复重开 PR。
