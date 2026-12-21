@@ -29,8 +29,8 @@ window.__ModuleLoader__.load({
     const { EditorModal, FolderModal, PurgeModal } = require('./client.notes.modals.js');
     const { NOTES_CSS } = require('./client.notes.styles.js');
 
-    function NotesPage({ ctx }) {
-      const workspace = useNotesWorkspace(ctx);
+    function NotesPage({ ctx, workspaceRef }) {
+      const workspace = useNotesWorkspace(ctx, workspaceRef);
       const {
         theme, toggleTheme, loading, loadError, retryLoad,
         folder, folderDraft, setFolderDraft, folderOpen, folderBusy, folderError, fileErrors, serverWarning,

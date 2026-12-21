@@ -26,7 +26,14 @@ window.__ModuleLoader__.load({
     const TOOL_MODE_LABEL = { off: '关', ask: '需确认', direct: '直接' };
 
 function sget(ctx, name) {
-      try { return ctx && typeof ctx.get === 'function' ? ctx.get(name) : undefined; } catch { return undefined; }
+      if (!ctx) return undefined;
+      try {
+        if (typeof ctx.get === 'function') {
+          const viaGet = ctx.get(name);
+          if (viaGet !== undefined) return viaGet;
+        }
+      } catch { /* fall back to the injected service property below */ }
+      try { return ctx[name]; } catch { return undefined; }
     }
     function errText(err) { return String((err && err.message) || err); }
     function timeMs(value) {

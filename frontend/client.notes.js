@@ -46,9 +46,24 @@ window.__ModuleLoader__.load({
 
     function registerNotesUi(ctx) {
       const disposers = [];
-      const Page = (props) => h(page.NotesPage, { ...props, ctx });
+      const workspaceRef = { current: null };
+      const Page = (props) => h(page.NotesPage, { ...props, ctx, workspaceRef });
       const slots = ctx && ctx.slots;
       if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') return () => {};
+      // The folder chooser lives in the optional client uiWorkspace service. It
+      // is not a required plugin dependency, but capturing it through inject
+      // guarantees the native dialog is reachable once the workspace UI loads.
+      if (typeof ctx.inject === 'function') {
+        try {
+          const disposeWorkspace = ctx.inject(['uiWorkspace'], (scope) => {
+            workspaceRef.current = scope && scope.uiWorkspace ? scope.uiWorkspace : null;
+            if (scope && typeof scope.effect === 'function') {
+              scope.effect(() => () => { workspaceRef.current = null; });
+            }
+          });
+          if (typeof disposeWorkspace === 'function') disposers.push(disposeWorkspace);
+        } catch { /* pickFolder falls back to ctx.get/ctx.uiWorkspace and reports a clear error */ }
+      }
       disposers.push(slots.inject('sidebar.panellist', () => slots.register({
         name: 'sidebar.panellist',
         id: PANEL_ID,

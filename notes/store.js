@@ -17,8 +17,75 @@ import {
 export const MAX_SELECTED_NOTES = 5;
 export const STATE_VERSION = 1;
 
+const TRANSIENT_REPLACE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const DEFAULT_REPLACE_DELAYS = [0, 30, 80, 160];
+
 function nowIso() {
   return new Date().toISOString();
+}
+
+function retryDelay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function retryTransient(operation, delays) {
+  let lastError;
+  for (let attempt = 0; attempt < delays.length; attempt += 1) {
+    if (delays[attempt] > 0) await retryDelay(delays[attempt]);
+    try {
+      await operation();
+      return null;
+    } catch (error) {
+      lastError = error;
+      if (!TRANSIENT_REPLACE_CODES.has(error && error.code)) return error;
+    }
+  }
+  return lastError || null;
+}
+
+/**
+ * Replace an existing Markdown file with the already-written temp file.
+ *
+ * `rename(tmp, file)` is the normal atomic path. On Windows, sync clients,
+ * antivirus filters and editors that hold the destination without delete
+ * sharing can transiently reject that replace with EPERM/EACCES/EBUSY. Retry
+ * briefly, then fall back to CopyFileW (temp → destination) and finally an
+ * in-place write with the previous content restored if that write fails.
+ * `ops` is injectable for focused tests of those fallback branches.
+ */
+export async function replaceFileSafely(file, tmp, text, ops = {}, options = {}) {
+  const rename = ops.rename || ((from, to) => fs.rename(from, to));
+  const copyFile = ops.copyFile || ((from, to) => fs.copyFile(from, to));
+  const readFile = ops.readFile || ((target) => fs.readFile(target, 'utf8'));
+  const writeFile = ops.writeFile || ((target, value) => fs.writeFile(target, value, 'utf8'));
+  const unlink = ops.unlink || ((target) => fs.unlink(target));
+  const delays = Array.isArray(options.retryDelays) && options.retryDelays.length > 0
+    ? options.retryDelays
+    : DEFAULT_REPLACE_DELAYS;
+  const platform = options.platform || process.platform;
+
+  let error = await retryTransient(() => rename(tmp, file), delays);
+  if (!error) return 'rename';
+  if (platform !== 'win32' || !TRANSIENT_REPLACE_CODES.has(error && error.code)) throw error;
+
+  const copyError = await retryTransient(() => copyFile(tmp, file), delays);
+  if (!copyError) {
+    try { await unlink(tmp); } catch { /* best-effort temp cleanup */ }
+    return 'copy';
+  }
+  if (!TRANSIENT_REPLACE_CODES.has(copyError && copyError.code)) throw copyError;
+
+  let previous = null;
+  try { previous = await readFile(file); } catch { /* new file or unreadable destination */ }
+  const directError = await retryTransient(() => writeFile(file, text), delays);
+  if (!directError) {
+    try { await unlink(tmp); } catch { /* best-effort temp cleanup */ }
+    return 'write';
+  }
+  if (previous !== null) {
+    try { await writeFile(file, previous); } catch { /* best-effort rollback */ }
+  }
+  throw directError;
 }
 
 function cloneNote(note) {
@@ -62,6 +129,7 @@ export class NotesStore {
     this.watchTimer = null;
     this.disposed = false;
     this.queue = Promise.resolve();
+    this.writeRetryDelays = options.writeRetryDelays;
     this.ready = this.init().catch((error) => {
       this.stateWarning = `初始化便签存储失败：${errorText(error)}`;
     });
@@ -202,10 +270,14 @@ export class NotesStore {
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
       await fs.writeFile(tmp, text, 'utf8');
-      await fs.rename(tmp, file);
+      await replaceFileSafely(file, tmp, text, {}, { retryDelays: this.writeRetryDelays });
     } catch (error) {
       try { await fs.unlink(tmp); } catch { /* ignore */ }
-      throw new NotesError(`写入便签失败：${errorText(error)}`, 'write-failed');
+      const reason = error && error.code ? `${error.code}: ` : '';
+      const hint = TRANSIENT_REPLACE_CODES.has(error && error.code)
+        ? '（目标文件可能被其他程序、同步盘或杀毒软件占用，或文件为只读）'
+        : '';
+      throw new NotesError(`写入便签失败：${hint}${reason}${errorText(error)}`, 'write-failed');
     }
   }
 

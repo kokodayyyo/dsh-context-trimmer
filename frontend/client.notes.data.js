@@ -13,9 +13,9 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const { useState, useEffect, useRef } = React;
-    const { COLOR_META, errText, detectTheme, notesApi, noteTags, parseTasks, serializeTasks } = require('./client.notes.shared.js');
+    const { COLOR_META, errText, detectTheme, notesApi, noteTags, parseTasks, serializeTasks, sget } = require('./client.notes.shared.js');
 
-  function useNotesWorkspace(ctx) {
+  function useNotesWorkspace(ctx, workspaceRef) {
         const [theme, setTheme] = useState(detectTheme);
         const [loading, setLoading] = useState(true);
         const [loadError, setLoadError] = useState('');
@@ -242,14 +242,15 @@ window.__ModuleLoader__.load({
   
         async function pickFolder() {
           if (folderBusy) return;
-          const workspace = sget(ctx, 'uiWorkspace');
+          const workspace = (workspaceRef && workspaceRef.current) || sget(ctx, 'uiWorkspace');
           if (!workspace || typeof workspace.pickDirectory !== 'function') {
             setFolderError('当前环境没有可用的文件夹选择器；请直接输入文件夹绝对路径。');
             return;
           }
+          setFolderError('');
           try {
             const picked = await workspace.pickDirectory();
-            if (picked) { setFolderDraft(picked); setFolderError(''); }
+            if (picked) { updateFolderDraft(String(picked)); setFolderError(''); }
           } catch (err) {
             setFolderError('选择文件夹失败：' + errText(err));
           }

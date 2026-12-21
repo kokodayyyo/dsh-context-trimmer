@@ -393,6 +393,15 @@ window.__ModuleLoader__.load({
       transform: scale(0.92) translateY(16px);
       transition: transform 0.26s var(--ease-bounce), background-color 0.24s ease, border-color 0.24s ease; }
 .ctr-notes-root .modal-backdrop.open .editor-modal { transform: scale(1) translateY(0); }
+    /* Note editor: 69vh / 810px (25% shorter than the earlier 92vh / 1080px); width stays unchanged. */
+    .ctr-notes-root .editor-modal.note-editor-modal { height: min(69vh, 810px); max-height: calc(100vh - 28px); }
+    .ctr-notes-root .note-editor-modal .modal-body { min-height: 0; }
+    .ctr-notes-root .note-editor-modal .modal-body > .modal-textarea { flex: 1 1 auto; min-height: 260px; }
+    .ctr-notes-root .note-editor-modal .modal-body > .modal-quote-wrap { flex: 1 1 auto; min-height: 260px; display: flex; }
+    .ctr-notes-root .note-editor-modal .modal-quote-wrap .modal-textarea { min-height: 260px; flex: 1 1 auto; }
+    .ctr-notes-root .note-editor-modal .modal-code-wrap { flex: 1 1 auto; min-height: 0; }
+    .ctr-notes-root .note-editor-modal .modal-code-wrap .modal-code-textarea { flex: 1 1 auto; min-height: 260px; }
+    .ctr-notes-root .note-editor-modal .modal-checklist { flex: 1 1 auto; min-height: 0; }
 .ctr-notes-root .modal-head { padding: 13px 16px;
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       background: color-mix(in srgb, var(--n-bar) 60%, transparent);

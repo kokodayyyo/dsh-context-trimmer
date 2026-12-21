@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
         className: 'modal-backdrop open', id: 'editorBackdrop', 'aria-hidden': 'false',
         onClick: (event) => { if (event && event.target === event.currentTarget) onClose(); },
       },
-        h('div', { className: 'editor-modal', id: 'editorModal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '编辑便签', 'data-color': draft.color || 'yellow' },
+        h('div', { className: 'editor-modal note-editor-modal', id: 'editorModal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '编辑便签', 'data-color': draft.color || 'yellow' },
           h('div', { className: 'modal-head' },
             h('div', { className: 'modal-head-left' },
               statusTag(draft.status),
@@ -147,7 +147,7 @@ window.__ModuleLoader__.load({
               : draft.kind === 'code'
                 ? (() => {
                     const parsed = parseCodeBody(draft.body);
-                    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                    return h('div', { className: 'modal-code-wrap', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
                       h('textarea', {
                         className: 'modal-textarea', id: 'modalContentInput', placeholder: '补充代码说明…', value: parsed.intro, maxLength: 7900, 'aria-label': '便签代码说明', style: { minHeight: '66px' },
                         onChange: (event) => onChange({ body: composeCodeBody(event && event.target ? event.target.value : '', parsed.code) }),

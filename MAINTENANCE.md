@@ -14,7 +14,7 @@
 | 实测 DSH | `0.3.0-rc.4` |
 | `engines.dsh` | `>=0.3.0-rc.1` |
 | 仓库 | https://github.com/kokodayyyo/dsh-context-trimmer，分支 `main` |
-| 测试 | 合成 `93/93`，真实模块 `13/13` |
+| 测试 | 合成 `94/94`，真实模块 `13/13` |
 
 改代码后至少检查：`package.json` 的 `version`、`index.js` 的 `HOST_BUILD`（只在 Host 行为/输出有变化时上调）、`README.md` 里的版本号 / 构建号 / 用例数。
 
@@ -73,7 +73,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 & 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
 ```
 
-当前期望输出为 `93/93 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
+当前期望输出为 `94/94 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
 
 可选：`TRIMMER_LOG=<session.v4.jsonl.zstd> npm test` 可额外回放一份真实会话并执行一次修剪。
 

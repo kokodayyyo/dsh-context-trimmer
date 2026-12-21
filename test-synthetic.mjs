@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { replaceFileSafely } from './notes/store.js';
 
 // Never let synthetic benches read or write the real DSH home. Individual notes
 // tests may point DSH_HOME at a fresh subdirectory before calling apply().
@@ -3297,6 +3298,64 @@ await test('notes: write_note is a switched, confirmation-aware create/update to
   b.command({ action: 'set_tool', tool: 'note', mode: 'direct' });
   assert.ok(await failure(callNoteTool(b, { title: '空', content: '   ' })));
   assert.ok(await failure(callNoteTool(b, { title: '太长', content: 'x'.repeat(8001) })));
+});
+
+await test('notes: Windows replace fallback retries EPERM and falls back to copy / direct write with rollback', async () => {
+  const transient = (code, message = code) => Object.assign(new Error(message), { code });
+  const options = { platform: 'win32', retryDelays: [0] };
+
+  // Transient rename EPERM: a retry succeeds without touching fallback paths.
+  let renameCalls = 0;
+  assert.equal(await replaceFileSafely('note.md', 'note.tmp', 'new', {
+    rename: async () => { renameCalls += 1; if (renameCalls === 1) throw transient('EPERM'); },
+  }, { platform: 'win32', retryDelays: [0, 1] }), 'rename');
+  assert.equal(renameCalls, 2);
+
+  // Cloud-sync / filter drivers that reject replace-rename but accept CopyFileW.
+  const unlinked = [];
+  assert.equal(await replaceFileSafely('note.md', 'note.tmp', 'new', {
+    rename: async () => { throw transient('EPERM'); },
+    copyFile: async () => {},
+    unlink: async (file) => { unlinked.push(file); },
+  }, options), 'copy');
+  assert.deepEqual(unlinked, ['note.tmp']);
+
+  // Both rename and copy refused, but direct in-place write is allowed.
+  const directWrites = [];
+  unlinked.length = 0;
+  assert.equal(await replaceFileSafely('note.md', 'note.tmp', 'new', {
+    rename: async () => { throw transient('EPERM'); },
+    copyFile: async () => { throw transient('EACCES'); },
+    readFile: async () => 'old',
+    writeFile: async (file, text) => { directWrites.push([file, text]); },
+    unlink: async (file) => { unlinked.push(file); },
+  }, options), 'write');
+  assert.deepEqual(directWrites, [['note.md', 'new']]);
+  assert.deepEqual(unlinked, ['note.tmp']);
+
+  // Every replace path refused: restore previous content, surface the error.
+  const attempted = [];
+  const finalError = transient('EBUSY', 'destination busy');
+  let caught = null;
+  try {
+    await replaceFileSafely('note.md', 'note.tmp', 'new', {
+      rename: async () => { throw transient('EPERM'); },
+      copyFile: async () => { throw transient('EACCES'); },
+      readFile: async () => 'old content',
+      writeFile: async (file, text) => { attempted.push([file, text]); throw finalError; },
+      unlink: async () => {},
+    }, options);
+  } catch (error) { caught = error; }
+  assert.equal(caught, finalError);
+  assert.deepEqual(attempted, [['note.md', 'new'], ['note.md', 'old content']]);
+
+  // Non-transient errors do not trigger Windows fallback writes.
+  let copyCalls = 0;
+  await assert.rejects(() => replaceFileSafely('note.md', 'note.tmp', 'new', {
+    rename: async () => { throw transient('ENOENT', 'missing destination directory'); },
+    copyFile: async () => { copyCalls += 1; },
+  }, options), /missing destination directory/);
+  assert.equal(copyCalls, 0);
 });
 
 await test('notes: client helpers and chunk handoff load through the independent frontend module', async () => {
