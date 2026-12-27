@@ -9,12 +9,12 @@
 | 项目 | 值 |
 | --- | --- |
 | npm 包名 | `@local/dsh-context-trimmer`（仅供本地 `link:`，未发布 npm） |
-| 版本 | `2.7.0` |
-| Host 构建号 | `b31-notes-030`（`index.js` 的 `HOST_BUILD`） |
+| 版本 | `2.8.0` |
+| Host 构建号 | `b32-summary-030`（`index.js` 的 `HOST_BUILD`） |
 | 实测 DSH | `0.3.0-rc.4` |
 | `engines.dsh` | `>=0.3.0-rc.1` |
 | 仓库 | https://github.com/kokodayyyo/dsh-context-trimmer，分支 `main` |
-| 测试 | 合成 `94/94`，真实模块 `13/13` |
+| 测试 | 合成 `96/96`，真实模块 `13/13` |
 
 改代码后至少检查：`package.json` 的 `version`、`index.js` 的 `HOST_BUILD`（只在 Host 行为/输出有变化时上调）、`README.md` 里的版本号 / 构建号 / 用例数。
 
@@ -44,7 +44,7 @@
 1. 修改源文件后先做语法检查和两套测试（见下一节）。
 2. **改 Host**（`index.js`、`package.json`、`cordis.patch.yml` 等）：在 DSH 中重启进程；Host 只在启动时加载。
 3. **只改 Client**（`frontend/client.js` / `frontend/client.notes.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。`frontend/client.js` 是唯一 `./client` 入口，`frontend/client.notes.js` 必须留在同目录并保持 chunk 名字 `client.notes.js`（DSH 只从入口所在目录提供 `client.<name>.js`）。
-4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b31-notes-030`）。
+4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b32-summary-030`）。
 5. 开关状态（含模型写便签）存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。**便签选中集合相反**：它按会话从完整日志（含 fork 继承前缀）读取，fork 会继承；改 `notes/selection.js` 时不要把这两套语义混在一起。
 6. 便签文件夹路径存 `$DSH_HOME/data/dsh-context-trimmer/state.json`；测试或本地隔离必须把 `DSH_HOME` 指向临时目录，别让自动化测试读写用户的真实便签。
 
@@ -73,7 +73,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 & 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
 ```
 
-当前期望输出为 `94/94 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
+当前期望输出为 `96/96 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
 
 可选：`TRIMMER_LOG=<session.v4.jsonl.zstd> npm test` 可额外回放一份真实会话并执行一次修剪。
 
@@ -110,7 +110,8 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - **模型保留窗口只看表面轮次标签**：`lastTurnLabel` 不能混入 `openTurnNumber`（agent loop 的计数可以远大于表面轮次号；混用会让最近 2 轮保护失效，已有回归测试覆盖）。
 - **压缩规则**：`from`、`to` 是轮次标签端点；检查点正文 = 代码生成的范围前缀 + 模型/用户摘要；摘要必须非空、≤ 4000 字且最终替换内容严格短于原文。模型写入时 `summary.trimmer` 记录 `labelEnd`、`endUserSeq` 等字段，后续轮次标签保持不变。
 - **0.3 API 差异**：`Session` 从 `dsh-session-store` 取得，测试用 `Session.fromData(...)`；真实注册测试还会断言工具 schema 能通过 `assertSupportedJsonSchema` / `projectToolSchema`。
-- **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文。
+- **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文；压缩行只携带结构性 `checkpointSeq`，完整摘要按需通过只读的 `compressed_summary` action 读取。
+- **压缩摘要展开**：当前窗口内的检查点直接使用本地事件正文；窗口外旧行按 `checkpointSeq` 向 Host 读取并缓存。展开不改变模型上下文，不提供修剪/删除/再次压缩；检查点校验必须依据 `source.kind` 与结构化 `trimmer.mode === 'compress'`，不能靠正文前缀判断。
 - **「压缩建议…」只发普通用户消息**：通过 Client 会话服务 `session.prompt([...], 'queue')` 发给模型，不会直接写压缩事务。旧的手选起止轮次 + 手填摘要面板流程已移除；手动写入仍可用 `/trim_context` 命令。
 - **`strip_injected` 是面板专属**：模型工具不暴露它；持久注入清除前需要确认。
 - **便签 Markdown 是唯一内容事实源**：不要新增便签 JSON 数据库；全局 `state.json` 只保存文件夹等设置。软删除/恢复只改 frontmatter 的 `trashed`/`trashedAt`，彻底删除才 `unlink` 对应 `.md`；只处理带 `dsh_note: 1` 的受管文件。
@@ -120,7 +121,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 
 ## 5. 更新插件版本
 
-1. 按改动范围定版本号（当前是 `2.7.0`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
+1. 按改动范围定版本号（当前是 `2.8.0`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
 2. 改 `package.json` 的 `version`。
 3. 如果改了 Host 行为、命令输出或客户端依赖的字段，上调 `index.js` 的 `HOST_BUILD`，并同步更新 `README.md` 的版本、构建号和排查表里的 build 示例。
 4. 更新 README 中受影响的按钮说明、测试用例数、限制清单；不要留下旧按钮旧行为。

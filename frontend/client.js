@@ -561,6 +561,8 @@ window.__ModuleLoader__.load({
           row.compressed = true;
           row.meta = checkpointMeta(ev, trims);
           row.lastSeq = ev.seq;
+          row.checkpointSeq = ev.seq;
+          row.summaryText = textOf((ev.data || {}).content);
           row.assistant = previewText((ev.data || {}).content, 160);
           groups.push(row);
           current = null;
@@ -789,6 +791,7 @@ window.__ModuleLoader__.load({
             turn: label,
             label,
             labelEnd,
+            checkpointSeq: Number.isSafeInteger(g.checkpointSeq) ? g.checkpointSeq : g.firstSeq,
             startSeq: g.firstSeq,
             endSeq: g.lastSeq,
             nodeCount: g.nodes,
@@ -816,6 +819,7 @@ window.__ModuleLoader__.load({
             stripReason: '已压缩的摘要没有可清除的注入。',
             user: '',
             assistant: g.assistant,
+            summaryText: g.summaryText || '',
           };
         }
         const range = rangeFor(g.userSeq);
@@ -854,6 +858,81 @@ window.__ModuleLoader__.load({
           assistant: g.assistant,
         };
       }), lastCommand };
+    }
+
+    /**
+     * Overlay the text only the loaded window can show onto the Host's rows.
+     *
+     * Host rows are the structural authority (and cover the whole session);
+     * the window contributes previews and, for a compressed marker inside it,
+     * the complete checkpoint text. Compressed rows are matched by checkpoint
+     * seq rather than by the range's first userSeq, so a checkpoint can never
+     * inherit text from an unrelated ordinary row with the same anchor.
+     */
+    function mergeHostTurns(hostTurns, localTurns) {
+      const localByUser = new Map();
+      const localByCheckpoint = new Map();
+      for (const t of Array.isArray(localTurns) ? localTurns : []) {
+        if (!t) continue;
+        if (t.compressed && Number.isSafeInteger(t.checkpointSeq)) {
+          localByCheckpoint.set(t.checkpointSeq, t);
+        } else if (typeof t.userSeq === 'number') {
+          localByUser.set(t.userSeq, t);
+        }
+      }
+      return hostTurns.map((row) => {
+        if (row && row.compressed) {
+          const seq = Number.isSafeInteger(row.checkpointSeq) ? row.checkpointSeq : row.startSeq;
+          const mine = localByCheckpoint.get(seq);
+          return {
+            ...row,
+            checkpointSeq: seq,
+            assistant: row.assistant || (mine && mine.assistant) || '',
+            summaryText: row.summaryText || (mine && mine.summaryText) || '',
+          };
+        }
+        const mine = row && typeof row.userSeq === 'number' ? localByUser.get(row.userSeq) : undefined;
+        if (!mine) return row;
+        return { ...row, user: row.user || mine.user || '', assistant: row.assistant || mine.assistant || '' };
+      });
+    }
+
+    /** The checkpoint event seq for a compressed row, including older Host dumps. */
+    function summarySeqOf(t) {
+      if (!t) return null;
+      if (Number.isSafeInteger(t.checkpointSeq)) return t.checkpointSeq;
+      if (t.compressed && Number.isSafeInteger(t.startSeq)) return t.startSeq;
+      return null;
+    }
+
+    /**
+     * Read the Host's answer to one `compressed_summary` request from the live
+     * event window. The reply is a marker-shaped JSON row written after
+     * `afterSeq`; only that exact checkpoint's success reply qualifies.
+     */
+    function readHostSummary(snapshot, afterSeq, checkpointSeq) {
+      const entries = snapshot && Array.isArray(snapshot.entries) ? snapshot.entries : [];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        if (!entry || entry.type !== 'event' || !entry.event) continue;
+        const ev = entry.event;
+        if (ev.type !== 'command/done') continue;
+        if (typeof ev.seq !== 'number') continue;
+        if (afterSeq !== null && ev.seq <= afterSeq) continue;
+        const data = ev.data || {};
+        if (data.kind !== 'success' || typeof data.text !== 'string') continue;
+        const text = data.text.trim();
+        if (text.charAt(0) !== '{') continue;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.action === 'compressed_summary'
+            && parsed.checkpointSeq === checkpointSeq
+            && typeof parsed.text === 'string') {
+            return { checkpointSeq, text: parsed.text, seq: ev.seq };
+          }
+        } catch { /* not our summary reply */ }
+      }
+      return null;
     }
 
     function useSessionWindow(ctx, sessionId) {
@@ -1403,6 +1482,15 @@ window.__ModuleLoader__.load({
       const [commandCutoff, setCommandCutoff] = React.useState(0);
       const [suggestMode, setSuggestMode] = React.useState(false);
       const [rangeInput, setRangeInput] = React.useState('');
+      /** checkpointSeq -> expanded? */
+      const [expandedSummaries, setExpandedSummaries] = React.useState({});
+      /** checkpointSeq -> { status: 'loading' | 'ready' | 'error', text?, error? } */
+      const [summaryCache, setSummaryCache] = React.useState({});
+
+      React.useEffect(() => {
+        setExpandedSummaries({});
+        setSummaryCache({});
+      }, [sessionId]);
 
       const built = React.useMemo(
         () => buildTurns(winState.window && winState.window.entries),
@@ -1448,19 +1536,11 @@ window.__ModuleLoader__.load({
         ? noteStatus.mode
         : 'off';
       // The Host dump carries no conversation text on purpose (it is persisted as
-      // `command/done.text` in the session log). Previews come from the loaded
-      // window, matched by `userSeq`; a row outside the window simply has none.
+      // `command/done.text` in the session log). Previews, and the full text of a
+      // compressed marker still inside the window, come from the loaded window.
       const turns = React.useMemo(() => {
         if (!usingHost) return built.turns;
-        const local = new Map();
-        for (const t of built.turns) {
-          if (t && typeof t.userSeq === 'number') local.set(t.userSeq, t);
-        }
-        return host.state.turns.map((row) => {
-          const mine = typeof row.userSeq === 'number' ? local.get(row.userSeq) : undefined;
-          if (!mine) return row;
-          return { ...row, user: row.user || mine.user || '', assistant: row.assistant || mine.assistant || '' };
-        });
+        return mergeHostTurns(host.state.turns, built.turns);
       }, [usingHost, host.state.turns, built.turns]);
 
       // A command reports only "matched", never its own outcome, so success is
@@ -1737,6 +1817,50 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * Expand or collapse one compressed row.
+       *
+       * A checkpoint still inside the loaded window already carries its full
+       * text, so expansion is local and immediate. Older rows ask the Host for
+       * just that checkpoint (read-only); the answer is cached per checkpoint
+       * seq for this panel session, so closing and reopening costs no command.
+       */
+      async function toggleSummary(t) {
+        const seq = summarySeqOf(t);
+        if (seq === null) return;
+        const key = String(seq);
+        const wasOpen = expandedSummaries[key] === true;
+        setExpandedSummaries((prev) => ({ ...prev, [key]: !wasOpen }));
+        if (wasOpen) return;
+        if (typeof t.summaryText === 'string' && t.summaryText !== '') return;
+        const cached = summaryCache[key];
+        if (cached && (cached.status === 'ready' || cached.status === 'loading')) return;
+        setSummaryCache((prev) => ({ ...prev, [key]: { status: 'loading' } }));
+        try {
+          const before = typeof winState.getWindow === 'function' ? winState.getWindow() : null;
+          const beforeTail = windowTailSeq(before);
+          const res = await run('/trim_context ' + JSON.stringify({
+            action: 'compressed_summary',
+            checkpointSeq: seq,
+          }));
+          if (res && res.matched === false) {
+            throw new Error('Host 没有注册 /trim_context 命令（插件是否已加载？）');
+          }
+          let found = null;
+          for (let attempt = 0; attempt < 20 && found === null; attempt += 1) {
+            const now = typeof winState.getWindow === 'function' ? winState.getWindow() : null;
+            found = readHostSummary(now, beforeTail, seq);
+            if (found === null) await new Promise((resolve) => setTimeout(resolve, 60));
+          }
+          if (found === null) {
+            throw new Error('没读到 Host 返回的摘要全文，请点「刷新」重试；若仍失败，重启 DSH 加载新版 Host。');
+          }
+          setSummaryCache((prev) => ({ ...prev, [key]: { status: 'ready', text: found.text } }));
+        } catch (err) {
+          setSummaryCache((prev) => ({ ...prev, [key]: { status: 'error', error: errText(err) } }));
+        }
+      }
+
       function body() {
         if (winState.status === 'error') {
           return h('div', { style: S.err }, winState.reason || '无法读取会话事件');
@@ -1766,17 +1890,70 @@ window.__ModuleLoader__.load({
           }
 
           if (t.compressed) {
+            const seq = summarySeqOf(t);
+            const key = seq === null ? '' : String(seq);
+            const open = seq !== null && expandedSummaries[key] === true;
+            const cached = key === '' ? undefined : summaryCache[key];
+            const localText = typeof t.summaryText === 'string' ? t.summaryText : '';
+            const fullText = localText !== ''
+              ? localText
+              : (cached && cached.status === 'ready' ? cached.text : '');
+            const loading = open && fullText === '' && (!cached || cached.status === 'loading');
+            const failed = open && fullText === '' && cached && cached.status === 'error';
             return h('div', {
               key: 'turn-' + t.label + '-' + t.startSeq,
-              style: { ...S.card, ...S.cardDone },
+              role: 'button',
+              tabIndex: 0,
+              'aria-expanded': open,
+              title: open ? '点击收起摘要全文' : '点击查看摘要全文',
+              style: { ...S.card, ...S.cardDone, cursor: 'pointer' },
+              onClick: () => toggleSummary(t),
+              onKeyDown: (event) => {
+                if (!event) return;
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  toggleSummary(t);
+                }
+              },
             },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
                 h('strong', null, turnRangeText(t.label, t.labelEnd)),
                 h('span', { style: S.badgeDone }, '【已压缩】'),
-                h('span', { style: { marginLeft: 'auto', ...S.note } }, `${t.nodeCount} 个节点`)
+                h('span', { style: { marginLeft: 'auto', ...S.note } }, `${t.nodeCount} 个节点`),
+                h('span', { style: S.badge }, open ? '收起 ▴' : '查看全文 ▾')
               ),
-              t.assistant ? h('div', null, h('strong', null, '摘要：'), previewText(t.assistant, 140)) : null,
-              h('div', { style: S.note }, '这一段的问答已压缩为摘要；原文不再进入模型上下文。')
+              !open && t.assistant
+                ? h('div', null, h('strong', null, '摘要：'), previewText(t.assistant, 140))
+                : null,
+              !open
+                ? h('div', { style: S.note }, '这一段的问答已压缩为摘要；原文不再进入模型上下文。点击查看摘要全文。')
+                : h('div', {
+                    onClick: (event) => {
+                      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+                    },
+                    style: {
+                      marginTop: '2px',
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--dsw-alias-border-subtle, rgba(0,0,0,0.08))',
+                      background: 'rgba(100,116,139,0.10)',
+                      maxHeight: '40vh',
+                      overflowY: 'auto',
+                    },
+                  },
+                    loading
+                      ? h('div', { style: S.note }, '正在读取压缩摘要全文…')
+                      : failed
+                        ? h('div', { style: S.err }, '读取失败：' + (cached.error || '未知错误'))
+                        : h('div', {
+                            style: {
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                              userSelect: 'text',
+                              lineHeight: '1.65',
+                            },
+                          }, fullText || '（摘要为空）')
+                  )
             );
           }
 
@@ -2113,7 +2290,11 @@ window.__ModuleLoader__.load({
         let label = '已更新上下文视图';
         try {
           const parsed = JSON.parse(text);
-          label = `已更新上下文视图（${Array.isArray(parsed.turns) ? parsed.turns.length : '?'} 轮 · ${parsed.build || '?'}）`;
+          if (parsed && parsed.action === 'compressed_summary') {
+            label = '已读取压缩摘要全文';
+          } else {
+            label = `已更新上下文视图（${Array.isArray(parsed.turns) ? parsed.turns.length : '?'} 轮 · ${parsed.build || '?'}）`;
+          }
         } catch { /* keep the generic label */ }
         return h('div', { style: { ...S.note, padding: '2px 0' } }, prefix + label);
       }
@@ -2329,6 +2510,7 @@ window.__ModuleLoader__.load({
     if (typeof window !== 'undefined' && window.__CONTEXT_TRIMMER_TEST__ === true) {
       plugin.__test = {
         buildTurns, settledFeedback, rowActions, parseTurnRange, compressionPrompt, sendPromptToModel,
+        mergeHostTurns, readHostSummary, summarySeqOf,
       };
     }
     return plugin;

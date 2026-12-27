@@ -1122,6 +1122,7 @@ await test('the panel folds the same surface as the Host, row for row', async ()
     endUserSeq: r.endUserSeq,
     startSeq: r.startSeq,
     endSeq: r.endSeq,
+    checkpointSeq: r.checkpointSeq,
     nodeCount: r.nodeCount,
     removed: r.removed,
     compressed: r.compressed,
@@ -1152,6 +1153,52 @@ await test('the panel folds the same surface as the Host, row for row', async ()
     const clientRows = plugin.__test.buildTurns(entries).turns;
     assert.deepEqual(clientRows.map(shape), hostRows.map(shape), `rows diverged in the ${scenario} case`);
   }
+});
+
+await test('compressed rows keep full text locally and fetch it only on demand for old rows', async () => {
+  const plugin = await loadClientPlugin();
+  const { buildTurns, mergeHostTurns, readHostSummary, summarySeqOf } = plugin.__test;
+  const b = deleteBench();
+  const summary = '第一段摘要\n\n第二段细节';
+  assert.equal(b.run({ action: 'compress_turns', from: 1, to: 2, summary }).kind, 'success');
+
+  const entries = b.session.log.map((event) => ({ type: 'event', event }));
+  const local = buildTurns(entries).turns;
+  const localRow = local.find((t) => t.compressed);
+  assert.ok(localRow);
+  assert.ok(Number.isSafeInteger(localRow.checkpointSeq));
+  assert.equal(localRow.summaryText,
+    `（第 1–2 轮问答已压缩为以下摘要；原文已从上下文中移除）\n${summary}`);
+  assert.equal(localRow.assistant.includes('\n'), false, 'collapsed preview stays compact');
+  assert.equal(summarySeqOf(localRow), localRow.checkpointSeq);
+
+  const hostRows = JSON.parse(b.run({ action: 'list_json' }).text).turns;
+  const hostRow = hostRows.find((t) => t.compressed);
+  assert.equal(hostRow.checkpointSeq, localRow.checkpointSeq);
+  assert.equal(Object.hasOwn(hostRow, 'summaryText'), false);
+  const merged = mergeHostTurns(hostRows, local).find((t) => t.compressed);
+  assert.equal(merged.summaryText, localRow.summaryText);
+  const oldOnly = mergeHostTurns(hostRows, []).find((t) => t.compressed);
+  assert.equal(oldOnly.summaryText, '', 'a row outside the window starts without local text');
+  assert.equal(oldOnly.checkpointSeq, localRow.checkpointSeq, 'the Host still identifies the checkpoint');
+
+  const reply = JSON.parse(b.run({
+    action: 'compressed_summary', checkpointSeq: hostRow.checkpointSeq,
+  }).text);
+  const snapshot = {
+    entries: [
+      { type: 'event', event: { type: 'command/done', seq: 500, data: { kind: 'success', text: JSON.stringify(reply) } } },
+    ],
+  };
+  assert.equal(readHostSummary(snapshot, 500, hostRow.checkpointSeq), null, 'replies at or before the captured tail are ignored');
+  assert.equal(readHostSummary(snapshot, 499, hostRow.checkpointSeq + 1), null, 'exact checkpoint only');
+  const fresh = {
+    entries: [
+      ...snapshot.entries,
+      { type: 'event', event: { type: 'command/done', seq: 503, data: { kind: 'success', text: JSON.stringify(reply) } } },
+    ],
+  };
+  assert.equal(readHostSummary(fresh, 500, hostRow.checkpointSeq).text, localRow.summaryText);
 });
 
 await test('the settle rule recognises a landed action and ignores an unchanged surface', async () => {
@@ -2665,6 +2712,37 @@ await test('compress_turns writes one wide transaction and replaces the whole ra
   assert.equal(b.row(1).canStrip, false);
   assert.match(b.run({ action: 'list' }).text, /第 1–2 轮 · 【已压缩】/);
   assertRestorable(b.session.log);
+});
+
+await test('compressed_summary returns the full text of only this plugin\'s compression checkpoint', () => {
+  const b = deleteBench();
+  const summary = '第一行摘要\n\n第二行细节';
+  assert.equal(b.run({ action: 'compress_turns', from: 1, to: 2, summary }).kind, 'success');
+  const row = b.row(1);
+  assert.equal(row.compressed, true);
+  assert.ok(Number.isSafeInteger(row.checkpointSeq), 'a compressed row exposes its checkpoint seq');
+  const seqBefore = b.session.seq;
+  const reply = b.run({ action: 'compressed_summary', checkpointSeq: row.checkpointSeq });
+  assert.equal(reply.kind, 'success', reply.text);
+  const payload = JSON.parse(reply.text);
+  assert.equal(payload.action, 'compressed_summary');
+  assert.equal(payload.checkpointSeq, row.checkpointSeq);
+  assert.equal(payload.label, 1);
+  assert.equal(payload.labelEnd, 2);
+  assert.equal(payload.text,
+    `（第 1–2 轮问答已压缩为以下摘要；原文已从上下文中移除）\n${summary}`);
+  assert.equal(b.session.seq, seqBefore, 'reading a summary must not write to the log');
+
+  const dump = JSON.parse(b.run({ action: 'list_json' }).text);
+  const dumpRow = dump.turns.find((t) => t.label === 1);
+  assert.equal(Object.hasOwn(dumpRow, 'summaryText'), false, 'the periodic dump keeps omitting text');
+  assert.equal(Object.hasOwn(dumpRow, 'assistant'), false, 'the periodic dump keeps omitting previews');
+
+  for (const checkpointSeq of [undefined, 999999, b.row(3).startSeq]) {
+    const bad = b.run({ action: 'compressed_summary', checkpointSeq });
+    assert.equal(bad.kind, 'error');
+    assert.equal(b.session.seq, seqBefore);
+  }
 });
 
 await test('labels survive compression and later turns keep their numbers', () => {

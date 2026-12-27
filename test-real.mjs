@@ -360,6 +360,16 @@ await test('compress writes a transaction the real restore accepts', () => {
   assert.equal(after[0].compressed, true);
   assert.equal(after[0].label, 1);
   assert.equal(after[0].labelEnd, 2);
+  assert.ok(Number.isSafeInteger(after[0].checkpointSeq));
+  assert.equal(after[0].checkpointSeq, checkpoint.seq);
+  const seqBefore = session.seq;
+  const reply = JSON.parse(invoke({
+    action: 'compressed_summary', checkpointSeq: after[0].checkpointSeq,
+  }).text);
+  assert.equal(reply.action, 'compressed_summary');
+  assert.equal(reply.checkpointSeq, checkpoint.seq);
+  assert.equal(reply.text, checkpoint.data.content[0].text);
+  assert.equal(session.seq, seqBefore, 'reading the summary is read-only');
 });
 
 await test('a rejected batch member leaves the plugin usable and the log untouched', () => {

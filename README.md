@@ -9,7 +9,7 @@
 - 2.3 起可以选择让**模型自己**做「只留问答」；2.4 起带确认卡片（三档：关 / 需确认 / 直接）；2.5 起「删除整轮」也按同样方式开放给模型；2.6 起「范围压缩为摘要」是第三个独立工具和第三个独立开关。
 - 2.7 起新增独立「便签」：指定一个文件夹后，以 Markdown 文件保存便签，支持垃圾桶；每个会话可选 1–5 个便签强制注入每轮上下文（fork 继承）；第四个模型工具 `write_note` 可新建/更新便签，但没有删除工具。
 
-当前版本 `2.7.0`，Host 构建号 `b31-notes-030`。
+当前版本 `2.8.0`，Host 构建号 `b32-summary-030`。
 
 ---
 
@@ -42,8 +42,8 @@
 
 ### 确认装对了版本
 
-1. `/trim_context {"action":"build"}` → `Host 构建版本：b31-notes-030`
-2. 面板头部徽章 → `全量 · b31-notes-030`
+1. `/trim_context {"action":"build"}` → `Host 构建版本：b32-summary-030`
+2. 面板头部徽章 → `全量 · b32-summary-030`
 
 ---
 
@@ -80,6 +80,8 @@
 按钮是否可用由 Host 计算（`canTrim` / `canDelete` / `canStrip` / `canStripDurable` + `trimReason` 等），面板只渲染结论，因此不会出现「点了必失败」的按钮。
 
 > 面板的「压缩建议…」只负责把轮次范围发给模型，由模型给出摘要建议；它不会自己写事务。真正写入仍走模型独立的 `compress_turns` 工具（确认卡片里是模型写的摘要）或手动命令。摘要非空、不超过 4000 字，且代码生成的「范围前缀 + 摘要」必须严格短于被折叠的原文；太短的范围会直接拒绝，因为压缩后反而变长。
+
+> 压缩范围行可以**点击展开摘要全文**（包含代码生成的「范围前缀 + 摘要」，保留换行）：再点一次收起。检查点事件仍在当前已加载窗口内时直接展开；历史窗口之外的旧行会向 Host 发一条只读的 `compressed_summary` 请求，取回该检查点正文并按 `checkpointSeq` 缓存。展开/收起不会修改会话上下文，也不会触发任何修剪、删除或再次压缩。
 
 > 注：修剪**不保留** `reasoning` 块，且预览与折叠都只取 `text` 块——reasoning 既不该进 user 消息，也不该出现在「回复」预览里。
 
@@ -197,6 +199,7 @@
 ```
 /trim_context {"action":"list"}
 /trim_context {"action":"list_json"}
+/trim_context {"action":"compressed_summary","checkpointSeq":123}       ← 只读读取某段压缩摘要全文
 /trim_context {"action":"trim_tools","turn":2}
 /trim_context {"action":"delete_turn","turn":2}
 /trim_context {"action":"compress_turns","from":2,"to":5,"summary":"……"}
@@ -344,7 +347,7 @@ compaction/end      { compactionId, turn }
 | 「另一个压缩事务尚未结束」 | 本插件或压缩插件留下的未闭合括号。先等真正在跑的压缩结束；若是 `/trim_context` 打开的（2.2 起批写不会留下，旧版本可能），执行 `{"action":"repair"}` |
 | 按钮置灰 | 悬停看 tooltip，或看行下的「不可修剪/不可清除」原因 |
 | 面板里某轮删不掉但按钮可点 | 说明 Host 与面板版本不一致：确认 build 号一致后重装 |
-| 头部的 build 号不是 `b31-notes-030` | 对应的半部分还是旧代码：重装并重启 |
+| 头部的 build 号不是 `b32-summary-030` | 对应的半部分还是旧代码：重装并重启 |
 | 只有「模型修剪」按钮、没有「模型删除 / 模型压缩」按钮 | 客户端是新的但 Host 是旧的（`list_json` 里没有 `deleteTool` / `compressTool`）：重启 DSH |
 | 模型删除按钮一直显示「关」 | 删除开关和修剪开关是**两个**开关；确认你点的是右边的那个 |
 | 模型说没有 `delete_turn` 工具 | 删除开关在「关」，或这是另一个会话（档位按会话隔离），或 fork（fork 从关开始） |
@@ -393,9 +396,9 @@ DSH_MODULES=<...>/node_modules node test-real.mjs # 显式指定 DSH 包目录
 
 两套测试各有分工，不要用一个代替另一个：
 
-- **`test-synthetic.mjs`（94 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、范围压缩与标签保持、planner 与面板一致、批写原子性、四个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。便签用例覆盖文件夹前置条件、Markdown frontmatter/垃圾桶/彻底删除/外部编辑、选中上限与注入文本、fork 继承与父子隔离、`write_note` 的 ask/direct/取消/反馈、以及独立 chunk 的加载交接。它还带一个 `assertRestorable()`，把**恢复时**的规则复刻出来，成功路径都会跑一遍。
+- **`test-synthetic.mjs`（96 例）**用 `FakeSession` 复刻 `dsh-session` 的 surface fold 与**写入时**的校验，证明插件自身的逻辑自洽（跨度选择、轮次分组、范围压缩与标签保持、压缩摘要全文读取、planner 与面板一致、批写原子性、四个模型工具各自的档位/确认/反馈/保留窗口/互不越权）。便签用例覆盖文件夹前置条件、Markdown frontmatter/垃圾桶/彻底删除/外部编辑、选中上限与注入文本、fork 继承与父子隔离、`write_note` 的 ask/direct/取消/反馈、以及独立 chunk 的加载交接。它还带一个 `assertRestorable()`，把**恢复时**的规则复刻出来，成功路径都会跑一遍。
   **它不能证明「写进当前 DSH 是合法的」**——那是另一回事。
-- **`test-real.mjs`（13 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-store`、`dsh-session-data`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`（0.2 上自动退回 `Session.create`，0.3 上用 `Session.fromData`），用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中五例涉及模型工具/便签：**在模型的一步中间写检查点**（修剪、删除、压缩各一例）、**四个工具定义都能通过真实注册表的 schema 校验**，以及**真实 Session 的便签选中进入运行时上下文、`write_note` 写 Markdown 文件**。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。真实便签测试不接触用户的 `~/.dsh`：测试进程把 `DSH_HOME` 指向临时目录。
+- **`test-real.mjs`（13 例）**直接 import 真实的 `@deepseek-ai/dsh-session`、`dsh-session-store`、`dsh-session-data`、`dsh-session-format-v3-to-v4` 与 `dsh-tools`（0.2 上自动退回 `Session.create`，0.3 上用 `Session.fromData`），用真 `Session` 驱动插件，再把整条日志喂给真解码器与 `restoreReleasedV4Artifact`，断言「这个会话重启后能打开」。其中五例涉及模型工具/便签：**在模型的一步中间写检查点**（修剪、删除、压缩各一例）、**四个工具定义都能通过真实注册表的 schema 校验**，以及**真实 Session 的便签选中进入运行时上下文、`write_note` 写 Markdown 文件**；真实压缩用例还会核对 `compressed_summary` 返回完整 checkpoint 正文且不改动日志。DSH 的包不在本仓库里，所以这个文件是**可选**的：找不到模块时打印 SKIP 并 exit 0（`npm test` 仍绿）。真实便签测试不接触用户的 `~/.dsh`：测试进程把 `DSH_HOME` 指向临时目录。
 
 首选的 `DSH_MODULES` 来源就是**安装目录里的那一份**——Desktop 的包在 `app.asar` 内，普通 `node` 读不了，用运行时的 Electron 跑：
 
@@ -434,13 +437,14 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - 一轮内的 `reasoning` 不保留；没有纯文本回答的轮次会得到一个占位说明。
 - 折叠后不会立刻重算上下文占用，需等下一次发送。
 - **面板数据通道**：每次刷新仍会通过 `command/done` 的文本携带一次结构化行数据（不含对话正文；1000 轮约 200KB），因而会写进会话日志。彻底的解法是给面板单独注册一个 remote 端点；这需要改动 Host/Web 两半的传输层，留作下一轮。
+- 窗口外的压缩行首次展开时，会通过 `/trim_context {"action":"compressed_summary","checkpointSeq":…}` 读取该检查点正文；这条命令的 `command/done` 会把摘要文本写进会话日志，面板会话内会按检查点缓存，后续收起/展开不重复请求。该操作只读，不改变模型可见的 surface。
 - 面板里的问答预览来自**已加载的窗口**；窗口之外的轮次只显示结构性信息（轮次号、工具调用数、注入条数）。这是为了避免把对话正文复制进命令日志。
 - **模型可修剪 / 可删除 / 可压缩 / 可写便签**各自打开后，每次请求多约 400 token 的工具 schema；关掉即消失（四个都关则零）。
 - 确认卡片是 DSH 的问题卡，不是浮层模态框；等待期间该工具调用处于「未返回」状态（实测：此时杀掉进程，会话仍能正常恢复）。
 - 子代理里无法弹确认卡片（平台限制），只能改用「直接」档或用面板。
 - 模型只能操作**已结束**的轮次；它看不到问答正文之外的任何内容，也看不到轮次目录以外的历史。
 - 模型删除拿走的是**整轮问答**（含用户的提问），只留一行占位；这是模型上下文工具里更不可逆的那个，所以直接档配色是红的，确认卡片的措辞也单独写。
-- 压缩生成的摘要行是**惰性行**：它只用于展示，不能再被修剪、删除或再次压缩（原文仍完整留在日志里）。范围压缩本身也**不可撤销**。
+- 压缩生成的摘要行是**惰性行**：可以点击查看摘要全文，但不能再被修剪、删除或再次压缩（原文仍完整留在日志里）。范围压缩本身也**不可撤销**。
 - 范围压缩的摘要由模型或用户填写；代码只生成范围前缀并校验非空/长度/必须缩短，不保证摘要的语义质量，因此**确认卡片会完整展示摘要**，`ask` 档建议保持开启。
 - 确认卡片的**超时分支没有单元测试**（需要假计时器），只做过人工验证。
 - 便签正文上限为 8000 字符，单个便签文件由插件按 frontmatter + Markdown 管理；外部编辑器修改会在下次列表刷新（或文件监听触发时）生效，不会静默覆盖未管理的 Markdown。

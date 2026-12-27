@@ -78,7 +78,7 @@ export const inject = ['commands', 'sessions'];
  * running the code I just wrote?" stops being a guess — replacing an installed
  * package needs a process restart, and an unchanged number proves it.
  */
-const HOST_BUILD = 'b31-notes-030';
+const HOST_BUILD = 'b32-summary-030';
 
 /** `source.kind` of the replacement node inside a compaction transaction. */
 const COMPACT_KIND = 'compact-checkpoint';
@@ -679,6 +679,7 @@ function describeTurn(group, session, log, trims, plan, blocked, ranges) {
       turn: group.label,
       label: group.label,
       labelEnd: group.labelEnd,
+      checkpointSeq: checkpoint ? checkpoint.seq : group.startSeq,
       removed: false,
       compressed: true,
       running: false,
@@ -1881,6 +1882,36 @@ function listTurnsJson(session, notes) {
 }
 
 /**
+ * Full text of one compressed-range checkpoint, read on demand.
+ *
+ * The panel's list dump deliberately omits conversation text so a periodic
+ * refresh does not copy it into command/done. A click on a compressed row is a
+ * different case: it asks for this one checkpoint's exact body, and the Host
+ * validates ownership from structured trimmer metadata before returning it.
+ * Read-only: nothing is appended to the surface or the log by this handler.
+ */
+function compressedSummaryJson(session, payload) {
+  const seq = Number(payload && payload.checkpointSeq);
+  if (!Number.isSafeInteger(seq)) return fail('需要 checkpointSeq（压缩检查点的 seq 整数）。');
+  const log = logEvents(session);
+  const trims = trimmerIndex(log);
+  const ev = log.find((item) => item && item.seq === seq);
+  if (!isCompressMarker(ev, trims)) {
+    return fail(`第 ${seq} 号事件不是本插件写入的压缩摘要检查点，或已被替换。请刷新面板后重试。`);
+  }
+  const text = textOf((ev.data || {}).content);
+  if (text.trim() === '') return fail(`第 ${seq} 号压缩检查点没有摘要正文。`);
+  const meta = checkpointMeta(ev, trims) || {};
+  return ok(JSON.stringify({
+    action: 'compressed_summary',
+    checkpointSeq: seq,
+    label: Number.isSafeInteger(meta.label) ? meta.label : null,
+    labelEnd: Number.isSafeInteger(meta.labelEnd) ? meta.labelEnd : null,
+    text,
+  }));
+}
+
+/**
  * One fold of the surface into rows, shared by every reader.
  *
  * The panel dump, the human `list` report and the model's `list` answer are
@@ -2275,6 +2306,7 @@ export function apply(ctx) {
       try {
         if (action === 'list') return listTurns(session);
         if (action === 'list_json') return listTurnsJson(session, notes);
+        if (action === 'compressed_summary') return compressedSummaryJson(session, payload);
         if (action === 'build') return ok(`Host 构建版本：${HOST_BUILD}`);
         // The switch. It records nothing itself: the command service already
         // appends `command/run` with this raw JSON as `args`, and `toolMode`
