@@ -259,7 +259,10 @@ function NotesInjectSection(props) {
             onClick: () => { setOpen((value) => !value); setSearchOpen(false); },
           }, (open ? '▾ ' : '▸ ') + '便签注入'),
           h('span', { className: 'ctr-inj-badge', title: '当前会话强制注入的便签数量（最多 5 个）' }, `${ids.length}/${max}`),
-          h('button', { type: 'button', className: 'ctr-inj-refresh', title: '刷新便签库', onClick: loadLibrary }, '刷新'),
+          h('button', {
+            type: 'button', className: 'ctr-inj-refresh', title: '刷新便签库',
+            onClick: () => { setMsg(null); loadLibrary(); },
+          }, '刷新'),
         ),
         open ? h(React.Fragment, null,
           h('div', { className: 'ctr-inj-note' }, '每个会话独立选择；fork 出的分支会继承当前选中集合。选中的便签会在每轮作为运行时上下文注入。'),
