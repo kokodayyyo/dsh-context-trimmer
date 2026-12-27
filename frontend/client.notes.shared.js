@@ -167,10 +167,20 @@ function sget(ctx, name) {
       const flat = String(body || '').replace(/\s+/g, ' ').trim();
       return flat.length > maxLen ? flat.slice(0, maxLen - 1) + '…' : flat;
     }
-    function plainText(note) {
+function plainText(note) {
       if (!note) return '';
       if (note.kind === 'checklist') return parseTasks(note.body).map((item) => `${item.done ? '☑' : '☐'} ${item.text}`).join(' · ');
       return String(note.body || '');
+    }
+
+    /** Comparator fragment: pinned notes sort before unpinned notes. */
+    function comparePinnedFirst(a, b) {
+      return Number(Boolean(b && b.pinned === true)) - Number(Boolean(a && a.pinned === true));
+    }
+
+    /** Wrap an existing comparator so pinned notes move to the front, otherwise keeping its order. */
+    function pinnedFirst(compare) {
+      return (a, b) => comparePinnedFirst(a, b) || (typeof compare === 'function' ? compare(a, b) : 0);
     }
     function statusLabel(status) { return status === 'completed' ? '已完成' : '待办'; }
 
@@ -180,6 +190,7 @@ function sget(ctx, name) {
       formatClock, getDayGroupLabel, formatShortTime, basename,
       noteTags, parseTasks, serializeTasks, parseCodeBody, composeCodeBody,
       parseTagsText, parseChecklistItems, checklistToMarkdown, previewPlain, plainText, statusLabel,
+      comparePinnedFirst, pinnedFirst,
     };
   },
 });

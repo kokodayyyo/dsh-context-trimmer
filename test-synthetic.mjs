@@ -3563,6 +3563,24 @@ await test('notes: one-time injection inserts the full note as a composer quote 
   assert.throws(() => api.insertNoteQuote({ get: (name) => (name === 'sessions' ? { binding: () => undefined } : undefined) }, 's-1', note), /尚未打开/);
 });
 
+await test('notes: pinned notes sort before unpinned notes without changing the base order', async () => {
+  const plugin = await loadClientPlugin();
+  const helpers = plugin.__notes && plugin.__notes.__test;
+  assert.ok(helpers && typeof helpers.pinnedFirst === 'function');
+  const byId = (a, b) => a.id.localeCompare(b.id);
+  const notes = [
+    { id: 'a', pinned: false, created: '2026-12-27T01:00:00.000Z' },
+    { id: 'b', pinned: true, created: '2026-12-27T02:00:00.000Z' },
+    { id: 'c', pinned: false, created: '2026-12-27T03:00:00.000Z' },
+    { id: 'd', pinned: true, created: '2026-12-27T04:00:00.000Z' },
+  ];
+  assert.deepEqual(notes.slice().sort(helpers.pinnedFirst(byId)).map((n) => n.id), ['b', 'd', 'a', 'c']);
+  assert.equal(helpers.comparePinnedFirst(notes[1], notes[0]) < 0, true);
+  assert.equal(helpers.comparePinnedFirst(notes[0], notes[2]), 0);
+  const todo = notes.slice().sort(helpers.pinnedFirst((a, b) => new Date(b.created) - new Date(a.created)));
+  assert.deepEqual(todo.map((n) => n.id), ['d', 'b', 'c', 'a'], 'pinned notes keep newest-first order among themselves');
+});
+
 try {
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 } catch { /* Windows may briefly hold a file from a watcher */ }

@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const {
-      timeMs, plainText, noteTags, statusLabel, getDayGroupLabel, basename,
+      timeMs, plainText, noteTags, statusLabel, getDayGroupLabel, basename, comparePinnedFirst, pinnedFirst,
       formatClock, formatShortTime,
     } = require('./client.notes.shared.js');
     const { Icon, StatusSwitch, statusTag, highlightText } = require('./client.notes.ui.js');
@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
   /* ------------------------------------------------------------ derived UI */
         const displayNotes = notes.map((note) => (draft && draft.id === note.id ? { ...note, ...draft } : note));
         const todoNotes = displayNotes.filter((n) => !n.trashed && n.status === 'todo')
-          .sort((a, b) => timeMs(b.created) - timeMs(a.created));
+          .sort(pinnedFirst((a, b) => timeMs(b.created) - timeMs(a.created)));
         const completedAll = displayNotes.filter((n) => !n.trashed && n.status === 'completed');
         const trashNotes = displayNotes.filter((n) => n.trashed === true)
           .sort((a, b) => timeMs(b.trashedAt || b.updated) - timeMs(a.trashedAt || a.updated));
@@ -56,22 +56,30 @@ window.__ModuleLoader__.load({
         const trimmedSearch = searchQuery.trim();
         const sq = trimmedSearch.toLowerCase();
         const searchMatches = displayNotes.filter((n) => !n.trashed)
-          .sort((a, b) => (a.status !== b.status ? (a.status === 'todo' ? -1 : 1) : timeMs(b.completed || b.created) - timeMs(a.completed || a.created)))
+          .sort((a, b) => {
+            if (a.status !== b.status) return a.status === 'todo' ? -1 : 1;
+            return comparePinnedFirst(a, b) || timeMs(b.completed || b.created) - timeMs(a.completed || a.created);
+          })
           .filter((n) => !sq || `${statusLabel(n.status)} ${n.title || ''} ${plainText(n)} ${noteTags(n).map((t) => '#' + t).join(' ')}`.toLowerCase().includes(sq));
         const searchTodoCount = searchMatches.filter((n) => n.status === 'todo').length;
         const searchDoneCount = searchMatches.length - searchTodoCount;
   
         const sidebarQ = sidebarQuery.trim().toLowerCase();
-        const sortedCompleted = completedAll.slice().sort((a, b) => {
+        const sortedCompleted = completedAll.slice().sort(pinnedFirst((a, b) => {
           const diff = timeMs(a.completed || a.created) - timeMs(b.completed || b.created);
           return sidebarSort === 'desc' ? -diff : diff;
-        });
+        }));
         const sidebarFiltered = sidebarQ
           ? sortedCompleted.filter((n) => `${n.title || ''} ${plainText(n)} ${noteTags(n).map((t) => '#' + t).join(' ')}`.toLowerCase().includes(sidebarQ))
           : sortedCompleted;
         const sidebarGroups = [];
+        const pinnedCompleted = sidebarFiltered.filter((note) => note.pinned === true);
+        if (pinnedCompleted.length > 0) {
+          sidebarGroups.push({ key: 'g-pinned', label: '置顶' });
+          for (const note of pinnedCompleted) sidebarGroups.push({ key: note.id, note });
+        }
         let lastGroup = '';
-        for (const note of sidebarFiltered) {
+        for (const note of sidebarFiltered.filter((note) => note.pinned !== true)) {
           const group = getDayGroupLabel(note.completed || note.created);
           if (group !== lastGroup) { sidebarGroups.push({ key: 'g-' + group + '-' + sidebarGroups.length, label: group }); lastGroup = group; }
           sidebarGroups.push({ key: note.id, note });
