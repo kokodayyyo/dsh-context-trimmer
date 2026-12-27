@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-context-trimmer",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "description": "Context Trimmer for DSH: trim conversation context and keep folder-backed Markdown sticky notes as forced per-session context.",
   "private": true,
   "type": "module",

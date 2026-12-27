@@ -3507,6 +3507,62 @@ await test('notes: injection search shows the 10 most recent notes, then narrows
   assert.equal(api.noteSearchRows(notes, [], '完全不存在的关键词', 10).length, 0);
 });
 
+await test('notes: one-time injection inserts the full note as a composer quote without sending', async () => {
+  const plugin = await loadClientPlugin();
+  const api = plugin.__notes && plugin.__notes.__injectTest;
+  assert.ok(api && typeof api.insertNoteQuote === 'function');
+  const note = {
+    id: 'note-one',
+    title: '测试便签',
+    body: '## 小节\n\n正文 **加粗**\n- 条目',
+  };
+  assert.equal(api.noteFullText(note), '# 测试便签\n\n## 小节\n\n正文 **加粗**\n- 条目');
+  assert.equal(api.noteFullText({ title: '只有标题', body: '  ' }), '# 只有标题');
+  assert.equal(api.noteFullText({ title: '', body: '只有正文' }), '只有正文');
+  assert.equal(api.noteFullText({ title: '', body: '' }), '');
+
+  const calls = [];
+  let focused = 0;
+  const binding = { ctx: { scoped: true } };
+  const input = {
+    insertQuote(text, summary) {
+      calls.push({ text, summary });
+      return true;
+    },
+    focus() { focused += 1; },
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return { binding: (id) => (id === 's-1' ? binding : undefined) };
+      if (name === 'conversation') {
+        return { input: { for: (actx) => { assert.equal(actx, binding.ctx); return input; } } };
+      }
+      return undefined;
+    },
+  };
+  const full = api.insertNoteQuote(ctx, 's-1', note);
+  assert.equal(full, api.noteFullText(note));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, full, 'the quote carries the full Markdown');
+  assert.deepEqual(calls[0].summary, {
+    label: '🗒️', title: '测试便签', detail: '拾贴 Memoir 便签 · 全文已附入本条消息', body: '测试便签',
+  });
+  assert.equal(focused, 1, 'insertion focuses the composer');
+
+  const blocked = {
+    get(name) {
+      if (name === 'sessions') return { binding: () => binding };
+      if (name === 'conversation') return { input: { for: () => ({ insertQuote: () => false, focus() { focused += 1; } }) } };
+      return undefined;
+    },
+  };
+  assert.throws(() => api.insertNoteQuote(blocked, 's-1', note), /不可编辑/);
+  assert.equal(focused, 1, 'a refused insertion must not steal focus');
+  assert.throws(() => api.insertNoteQuote(ctx, 's-1', { title: '', body: '' }), /没有可插入/);
+  assert.throws(() => api.insertNoteQuote({ get: () => undefined }, 's-1', note), /会话服务不可用/);
+  assert.throws(() => api.insertNoteQuote({ get: (name) => (name === 'sessions' ? { binding: () => undefined } : undefined) }, 's-1', note), /尚未打开/);
+});
+
 try {
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 } catch { /* Windows may briefly hold a file from a watcher */ }

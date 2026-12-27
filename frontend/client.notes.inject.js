@@ -103,8 +103,63 @@ window.__ModuleLoader__.load({
       }));
     }
 
+    /** The complete Markdown text inserted into the composer for a one-shot note. */
+    function noteFullText(note) {
+      if (!note) return '';
+      const title = String(note.title || '').trim();
+      const body = String(note.body || '').replace(/\r\n?/g, '\n').trim();
+      const parts = [];
+      if (title !== '') parts.push('# ' + title);
+      if (body !== '') parts.push(body);
+      return parts.join('\n\n');
+    }
+
+    /** Compact composer presentation; the model still receives the full quote text. */
+    function noteQuoteSummary(note) {
+      const title = String((note && note.title) || '').trim() || '未命名便签';
+      return {
+        label: '🗒️',
+        title,
+        detail: '拾贴 Memoir 便签 · 全文已附入本条消息',
+        body: title,
+      };
+    }
+
+    /**
+     * Insert one note's full Markdown into the current Session's composer as a
+     * native atomic quote. This never sends and never changes the selected
+     * persistent-injection set. Existing draft text and reference chips stay
+     * intact; DSH expands the quote to a blockquote only when the user sends.
+     */
+    function insertNoteQuote(ctx, sessionId, note) {
+      const fullText = noteFullText(note);
+      if (fullText === '') throw new Error('便签没有可插入的正文。');
+      const sessions = ctx && typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+      if (!sessions || typeof sessions.binding !== 'function') {
+        throw new Error('会话服务不可用，无法定位当前对话输入框。');
+      }
+      const binding = sessions.binding(sessionId);
+      if (!binding || !binding.ctx) throw new Error('当前会话尚未打开，无法插入到对话输入框。');
+      const conversation = (typeof ctx.get === 'function' ? ctx.get('conversation') : undefined)
+        || (ctx && ctx.conversation);
+      const hub = conversation && conversation.input;
+      if (!hub || typeof hub.for !== 'function') {
+        throw new Error('对话输入框服务不可用（conversation 未加载）。');
+      }
+      const input = hub.for(binding.ctx);
+      if (!input || typeof input.insertQuote !== 'function') {
+        throw new Error('当前会话输入框不支持引用插入。');
+      }
+      const inserted = input.insertQuote(fullText, noteQuoteSummary(note));
+      if (!inserted) {
+        throw new Error('当前输入框不可编辑（可能正在提交或已被阻塞），请稍后再试。');
+      }
+      if (typeof input.focus === 'function') input.focus();
+      return fullText;
+    }
+
 function NotesInjectSection(props) {
-      const { ctx, host, usingHost, run, busy: parentBusy, onChanged, onCycleNoteTool, noteStatus, noteMode } = props;
+      const { ctx, sessionId, host, usingHost, run, busy: parentBusy, onChanged, onCycleNoteTool, noteStatus, noteMode } = props;
       const [open, setOpen] = useState(true);
       const [library, setLibrary] = useState({ loading: true, folder: '', notes: [], loadError: '' });
       const [query, setQuery] = useState('');
@@ -177,6 +232,22 @@ function NotesInjectSection(props) {
         applyIds([...ids, id]);
       }
       function remove(id) { applyIds(ids.filter((x) => x !== id)); }
+      function injectOnce(row) {
+        if (busy || parentBusy) return;
+        const note = library.notes.find((item) => item && item.id === row.id);
+        if (!note) {
+          setMsg({ kind: 'err', text: '便签已不在当前库中，请点「刷新」后重试。' });
+          return;
+        }
+        try {
+          insertNoteQuote(ctx, sessionId, note);
+          setSearchOpen(false);
+          setQuery('');
+          setMsg({ kind: 'ok', text: `已将「${note.title || '未命名便签'}」全文插入当前对话输入框；尚未发送。` });
+        } catch (err) {
+          setMsg({ kind: 'err', text: '插入便签全文失败：' + errText(err) });
+        }
+      }
 
       const modeLabel = TOOL_MODE_LABEL[noteMode || 'off'] || '关';
       const canCycle = Boolean(noteStatus) && !busy && !parentBusy;
@@ -236,15 +307,30 @@ function NotesInjectSection(props) {
                               h('div', { className: 'ctr-inj-dropdown-head' },
                                 searching ? '匹配便签 · 最多 10 个' : '近期便签 · 最近 10 个'),
                               rows.length > 0
-                                ? rows.map((note) => h('button', {
-                                    key: note.id, type: 'button', role: 'option', 'aria-selected': 'false',
-                                    className: 'ctr-inj-option', disabled: busy || parentBusy,
-                                    title: '设为当前会话的注入便签',
-                                    onMouseDown: (event) => { if (event && event.preventDefault) event.preventDefault(); },
-                                    onClick: () => add(note.id),
+                                ? rows.map((note) => h('div', {
+                                    key: note.id, role: 'option', 'aria-selected': 'false',
+                                    className: 'ctr-inj-option',
                                   },
-                                    h('span', { className: 'ctr-inj-option-title' }, note.title),
-                                    note.snippet ? h('span', { className: 'ctr-inj-option-snippet' }, note.snippet) : null
+                                    h('div', { className: 'ctr-inj-option-main' },
+                                      h('span', { className: 'ctr-inj-option-title' }, note.title),
+                                      note.snippet ? h('span', { className: 'ctr-inj-option-snippet' }, note.snippet) : null
+                                    ),
+                                    h('div', { className: 'ctr-inj-option-actions' },
+                                      h('button', {
+                                        type: 'button', className: 'ctr-inj-mini ctr-inj-inject-once',
+                                        disabled: busy || parentBusy,
+                                        title: '把便签全文作为紧凑引用插入当前对话输入框（不发送）',
+                                        onMouseDown: (event) => { if (event && event.preventDefault) event.preventDefault(); },
+                                        onClick: () => injectOnce(note),
+                                      }, '一次注入'),
+                                      h('button', {
+                                        type: 'button', className: 'ctr-inj-mini ctr-inj-inject-persist',
+                                        disabled: busy || parentBusy,
+                                        title: '设为当前会话的持久注入便签（每轮生效）',
+                                        onMouseDown: (event) => { if (event && event.preventDefault) event.preventDefault(); },
+                                        onClick: () => add(note.id),
+                                      }, '持久注入')
+                                    )
                                   ))
                                 : h('div', { className: 'ctr-inj-dropdown-empty' },
                                     hasAvailable ? '没有匹配的便签。' : (library.notes.filter((n) => !n.trashed).length === 0 ? '便签库还是空的，请到「便签」页新建。' : '没有更多可添加的便签。')
@@ -276,6 +362,9 @@ function NotesInjectSection(props) {
       );
     }
 
-    return { NotesInjectSection, __test: { noteSearchRows, noteSnippet } };
+    return {
+      NotesInjectSection,
+      __test: { noteSearchRows, noteSnippet, noteFullText, noteQuoteSummary, insertNoteQuote },
+    };
   },
 });
