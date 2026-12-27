@@ -228,11 +228,6 @@ window.__ModuleLoader__.load({
 .ctr-notes-root .board-empty-hint { position: absolute; top: 48%; left: 36%; transform: translate(-50%, -50%);
       text-align: center; color: var(--text-muted); font-size: 13.5px; line-height: 1.7;
       display: flex; flex-direction: column; align-items: center; gap: 10px; pointer-events: none; }
-.ctr-notes-root .board-hint { position: fixed; bottom: 18px; left: 20px; z-index: 400;
-      display: flex; align-items: center; gap: 9px; padding: 7px 14px;
-      border-radius: var(--radius-pill); background: var(--surface); backdrop-filter: blur(14px);
-      border: 1px solid var(--border); font-size: 11.8px; color: var(--text-secondary);
-      white-space: nowrap; box-shadow: var(--shadow-note); }
 .ctr-notes-root .sticky-note { position: absolute; width: 280px; border-radius: var(--radius-lg);
       background-color: var(--n-bg);
       background-image: radial-gradient(rgba(0,0,0,0.018) 1px, transparent 0), linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0) 42%);
@@ -503,7 +498,6 @@ window.__ModuleLoader__.load({
 .ctr-notes-root > .modal-backdrop { position: absolute; }
 .ctr-notes-root .toast { position: absolute; }
 .ctr-notes-root .toast.is-error { background: #B91C1C; color: #fff; }
-.ctr-notes-root .board-hint { position: absolute; }
 /* Folder setup modal (same paper/glass language as the note editor). */
 .ctr-notes-root .folder-modal { width: min(580px, 100%); }
 .ctr-notes-root .folder-head-title { display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 680; letter-spacing: -0.01em; color: var(--n-text); }
@@ -565,7 +559,7 @@ window.__ModuleLoader__.load({
 .ctr-notes-root.is-narrow .completed-sidebar { top: 126px; }
 .ctr-notes-root.is-compact .board-stage { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: 14px; padding: 16px 14px 84px; }
 .ctr-notes-root.is-compact .sticky-note { width: 100%; flex-basis: auto; }
-.ctr-notes-root.is-compact .brand-name-text, .ctr-notes-root.is-compact .divider-v, .ctr-notes-root.is-compact .board-hint, .ctr-notes-root.is-compact .kbd-hint { display: none; }
+.ctr-notes-root.is-compact .brand-name-text, .ctr-notes-root.is-compact .divider-v, .ctr-notes-root.is-compact .kbd-hint { display: none; }
 .ctr-notes-root.is-compact .folder-toggle .folder-label { max-width: 66px; }
 .ctr-notes-root.is-compact .board-empty-hint, .ctr-notes-root.is-compact.is-sidebar-open .board-empty-hint { left: 50%; top: 38%; }
 .ctr-notes-root.is-compact .completed-sidebar { top: 126px; }

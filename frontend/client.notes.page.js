@@ -260,10 +260,6 @@ window.__ModuleLoader__.load({
             ),
           );
         }
-      const hints = view === 'trash'
-        ? ['垃圾桶中的便签不参与上下文注入', ' · ', '「恢复」会回到原来的待办/已完成状态', ' · ', '只有「彻底删除」才会删除 Markdown 文件']
-        : ['点击便签', ' 居中弹窗编辑', ' · ', '顶部圆点换色', ' · ', '点击或拖动底部滑块互转 ', '待办 / 已完成'];
-
       return h('div', { ref: rootRef, className: rootClass, 'data-theme': theme },
         h('style', null, NOTES_CSS),
         h('div', { className: 'ctr-board-scroll' },
@@ -271,14 +267,6 @@ window.__ModuleLoader__.load({
           renderBoardView(),
         ),
         renderSidebar(),
-        view === 'board' || view === 'trash'
-          ? h('div', { className: 'board-hint' },
-              h('span', null, view === 'trash' ? hints[0] : h(React.Fragment, null, h('b', null, '点击便签'), ' 居中弹窗编辑')),
-              ' · ',
-              view === 'trash' ? null : h(React.Fragment, null, h('span', null, '顶部圆点换色'), ' · ', h('span', null, '点击或拖动底部滑块互转 ', h('b', null, '待办 / 已完成'))),
-              view === 'trash' ? h(React.Fragment, null, '恢复后回到原状态', ' · ', '彻底删除会移除 Markdown 文件') : null,
-            )
-          : null,
         draft
           ? h(EditorModal, {
               key: draft.id, draft, saveError, onChange: updateDraft,
