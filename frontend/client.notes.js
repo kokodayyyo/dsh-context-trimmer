@@ -86,6 +86,7 @@ window.__ModuleLoader__.load({
       registerNotesUi,
       NotesPage: page.NotesPage,
       NotesInjectSection: inject.NotesInjectSection,
+      __injectTest: inject.__test,
       NotesIcon,
       __test: {
         parseTagsText: shared.parseTagsText,

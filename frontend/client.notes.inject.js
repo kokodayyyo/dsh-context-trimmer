@@ -11,14 +11,104 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const { useState, useEffect, useRef, useCallback } = React;
-    const { MAX_SELECTED, TOOL_MODE_LABEL, notesApi, errText } = require('./client.notes.shared.js');
+    const { MAX_SELECTED, TOOL_MODE_LABEL, notesApi, errText, plainText } = require('./client.notes.shared.js');
     const { INJECT_CSS } = require('./client.notes.styles.js');
+
+    const SEARCH_LIMIT = 10;
+
+    function noteRecency(note) {
+      return String((note && (note.updated || note.created)) || '');
+    }
+
+    function noteSearchFields(note) {
+      const title = String((note && note.title) || '');
+      const body = String(plainText(note) || '');
+      const tags = Array.isArray(note && note.tags) ? note.tags.map((tag) => String(tag)) : [];
+      return { title, body, tags };
+    }
+
+    function noteSnippet(note, query, limit = 84) {
+      const { body, tags } = noteSearchFields(note);
+      const flat = body.replace(/\s+/g, ' ').trim();
+      const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const matchingTags = tags.filter((tag) => tokens.some((token) => tag.toLowerCase().includes(token)));
+      const tagPrefix = matchingTags.map((tag) => '#' + tag).join(' ');
+      if (flat === '') return tagPrefix || tags.map((tag) => '#' + tag).join(' ');
+      let index = -1;
+      for (const token of tokens) {
+        index = flat.toLowerCase().indexOf(token);
+        if (index !== -1) break;
+      }
+      if (index === -1) {
+        const bodyPart = flat.length > limit ? flat.slice(0, limit - 1) + '…' : flat;
+        return tagPrefix ? tagPrefix + (bodyPart ? ' · ' + bodyPart : '') : bodyPart;
+      }
+      const start = Math.max(0, index - 24);
+      const end = Math.min(flat.length, start + limit);
+      let snippet = flat.slice(start, end);
+      if (start > 0) snippet = '…' + snippet;
+      if (end < flat.length) snippet += '…';
+      return snippet;
+    }
+
+    /**
+     * Candidate rows for the injection search dropdown.
+     *
+     * Empty query = the 10 most recently updated available notes. A query is
+     * split on whitespace; every token must appear somewhere, while title
+     * matches outrank tag and body matches. Trashed and already-selected notes
+     * never appear.
+     */
+    function noteSearchRows(notes, selectedIds, query, limit = SEARCH_LIMIT) {
+      const selected = new Set(Array.isArray(selectedIds) ? selectedIds : []);
+      const available = (Array.isArray(notes) ? notes : [])
+        .filter((note) => note && !note.trashed && !selected.has(note.id));
+      const maxRows = Number.isSafeInteger(limit) && limit > 0 ? limit : SEARCH_LIMIT;
+      const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const byRecent = (a, b) => noteRecency(b).localeCompare(noteRecency(a));
+      if (tokens.length === 0) {
+        return available.slice().sort(byRecent).slice(0, maxRows).map((note) => ({
+          id: note.id,
+          title: note.title || '未命名便签',
+          snippet: noteSnippet(note, ''),
+          updated: noteRecency(note),
+        }));
+      }
+      const scored = [];
+      for (const note of available) {
+        const fields = noteSearchFields(note);
+        const title = fields.title.toLowerCase();
+        const body = fields.body.toLowerCase();
+        const tags = fields.tags.map((tag) => tag.toLowerCase());
+        const haystack = [title, body, ...tags].join('\n');
+        if (!tokens.every((token) => haystack.includes(token))) continue;
+        let score = 0;
+        for (const token of tokens) {
+          if (title === token) score += 120;
+          else if (title.startsWith(token)) score += 70;
+          else if (title.includes(token)) score += 50;
+          if (tags.some((tag) => tag === token)) score += 35;
+          else if (tags.some((tag) => tag.includes(token))) score += 25;
+          if (body.startsWith(token)) score += 15;
+          else if (body.includes(token)) score += 10;
+        }
+        scored.push({ note, score });
+      }
+      scored.sort((a, b) => (b.score - a.score) || byRecent(a.note, b.note));
+      return scored.slice(0, maxRows).map(({ note }) => ({
+        id: note.id,
+        title: note.title || '未命名便签',
+        snippet: noteSnippet(note, query),
+        updated: noteRecency(note),
+      }));
+    }
 
 function NotesInjectSection(props) {
       const { ctx, host, usingHost, run, busy: parentBusy, onChanged, onCycleNoteTool, noteStatus, noteMode } = props;
       const [open, setOpen] = useState(true);
       const [library, setLibrary] = useState({ loading: true, folder: '', notes: [], loadError: '' });
       const [query, setQuery] = useState('');
+      const [searchOpen, setSearchOpen] = useState(false);
       const [busy, setBusy] = useState(false);
       const [msg, setMsg] = useState(null);
       const alive = useRef(true);
@@ -57,12 +147,9 @@ function NotesInjectSection(props) {
         };
       });
       const selectedSet = new Set(ids);
-      const activeNotes = library.notes.filter((note) => !note.trashed && !selectedSet.has(note.id));
-      const q = query.trim().toLowerCase();
-      const candidates = activeNotes.filter((note) => {
-        if (!q) return true;
-        return [note.title || '', note.body || '', ...(Array.isArray(note.tags) ? note.tags : [])].join('\n').toLowerCase().includes(q);
-      }).sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+      const hasAvailable = library.notes.some((note) => !note.trashed && !selectedSet.has(note.id));
+      const rows = noteSearchRows(library.notes, ids, query, SEARCH_LIMIT);
+      const searching = query.trim() !== '';
       const folderConfigured = Boolean(library.folder || (injection && injection.folderConfigured));
 
       async function applyIds(nextIds, okText) {
@@ -85,6 +172,8 @@ function NotesInjectSection(props) {
       function add(id) {
         if (ids.includes(id)) return;
         if (ids.length >= max) { setMsg({ kind: 'warn', text: `最多选择 ${max} 个注入便签。` }); return; }
+        setSearchOpen(false);
+        setQuery('');
         applyIds([...ids, id]);
       }
       function remove(id) { applyIds(ids.filter((x) => x !== id)); }
@@ -96,7 +185,7 @@ function NotesInjectSection(props) {
         h('div', { className: 'ctr-inj-head' },
           h('button', {
             type: 'button', className: 'ctr-inj-toggle', 'aria-expanded': open ? 'true' : 'false',
-            onClick: () => setOpen((value) => !value),
+            onClick: () => { setOpen((value) => !value); setSearchOpen(false); },
           }, (open ? '▾ ' : '▸ ') + '便签注入'),
           h('span', { className: 'ctr-inj-badge', title: '当前会话强制注入的便签数量（最多 5 个）' }, `${ids.length}/${max}`),
           h('button', { type: 'button', className: 'ctr-inj-refresh', title: '刷新便签库', onClick: loadLibrary }, '刷新'),
@@ -119,21 +208,51 @@ function NotesInjectSection(props) {
               ? h('div', { className: 'ctr-inj-error' }, '读取便签库失败：' + library.loadError)
               : h(React.Fragment, null,
                   library.loading ? h('div', { className: 'ctr-inj-note' }, '正在读取便签库…') : null,
-                  ids.length < max ? h('input', {
-                    className: 'ctr-inj-search', type: 'search', value: query, placeholder: '搜索可添加的便签…', 'aria-label': '搜索可添加的便签',
-                    onChange: (event) => setQuery(event && event.target ? event.target.value : ''),
-                  }) : h('div', { className: 'ctr-inj-note' }, '已达到 5 个上限；移除一个后才能继续添加。'),
                   ids.length < max
-                    ? h('div', { className: 'ctr-inj-list' },
-                        candidates.length === 0
-                          ? h('div', { className: 'ctr-inj-note' }, activeNotes.length === 0 ? (library.notes.filter((n) => !n.trashed).length === 0 ? '便签库还是空的，请到「便签」页新建。' : '没有更多可添加的便签。') : '没有匹配的便签。')
-                          : candidates.map((note) => h('button', {
-                              key: note.id, type: 'button', className: 'ctr-inj-mini ctr-inj-add', disabled: busy || parentBusy,
-                              title: '设为当前会话的注入便签',
-                              onClick: () => add(note.id),
-                            }, '+ ' + (note.title || '未命名便签'))),
+                    ? h('div', {
+                        className: 'ctr-inj-search-wrap',
+                        onBlur: (event) => {
+                          const next = event && event.relatedTarget;
+                          if (!event || !event.currentTarget || !next || !event.currentTarget.contains(next)) {
+                            setSearchOpen(false);
+                          }
+                        },
+                      },
+                        h('input', {
+                          className: 'ctr-inj-search', type: 'search', value: query, placeholder: '搜索可添加的便签…', 'aria-label': '搜索可添加的便签',
+                          'aria-expanded': searchOpen ? 'true' : 'false',
+                          onFocus: () => setSearchOpen(true),
+                          onClick: () => setSearchOpen(true),
+                          onChange: (event) => {
+                            setQuery(event && event.target ? event.target.value : '');
+                            setSearchOpen(true);
+                          },
+                          onKeyDown: (event) => {
+                            if (event && event.key === 'Escape') setSearchOpen(false);
+                          },
+                        }),
+                        searchOpen && !library.loading
+                          ? h('div', { className: 'ctr-inj-dropdown', role: 'listbox', 'aria-label': '可添加的便签' },
+                              h('div', { className: 'ctr-inj-dropdown-head' },
+                                searching ? '匹配便签 · 最多 10 个' : '近期便签 · 最近 10 个'),
+                              rows.length > 0
+                                ? rows.map((note) => h('button', {
+                                    key: note.id, type: 'button', role: 'option', 'aria-selected': 'false',
+                                    className: 'ctr-inj-option', disabled: busy || parentBusy,
+                                    title: '设为当前会话的注入便签',
+                                    onMouseDown: (event) => { if (event && event.preventDefault) event.preventDefault(); },
+                                    onClick: () => add(note.id),
+                                  },
+                                    h('span', { className: 'ctr-inj-option-title' }, note.title),
+                                    note.snippet ? h('span', { className: 'ctr-inj-option-snippet' }, note.snippet) : null
+                                  ))
+                                : h('div', { className: 'ctr-inj-dropdown-empty' },
+                                    hasAvailable ? '没有匹配的便签。' : (library.notes.filter((n) => !n.trashed).length === 0 ? '便签库还是空的，请到「便签」页新建。' : '没有更多可添加的便签。')
+                                  )
+                            )
+                          : null,
                       )
-                    : null,
+                    : h('div', { className: 'ctr-inj-note' }, '已达到 5 个上限；移除一个后才能继续添加。'),
                 ),
           h('div', { className: 'ctr-inj-hr' }),
           h('div', { className: 'ctr-inj-head' },
@@ -157,6 +276,6 @@ function NotesInjectSection(props) {
       );
     }
 
-    return { NotesInjectSection };
+    return { NotesInjectSection, __test: { noteSearchRows, noteSnippet } };
   },
 });

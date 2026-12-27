@@ -3466,6 +3466,47 @@ await test('notes: client helpers and chunk handoff load through the independent
   }
 });
 
+await test('notes: injection search shows the 10 most recent notes, then narrows by relevance', async () => {
+  const plugin = await loadClientPlugin();
+  const api = plugin.__notes && plugin.__notes.__injectTest;
+  assert.ok(api, 'the inject chunk must expose its search helper');
+
+  const notes = Array.from({ length: 14 }, (_, index) => ({
+    id: `note-${index}`,
+    title: `日常便签 ${index}`,
+    body: `第 ${index} 条正文，包含日常记录`,
+    tags: ['日常'],
+    updated: `2026-12-${String(index + 1).padStart(2, '0')}T12:00:00.000Z`,
+  }));
+  notes.push(
+    { id: 'selected', title: '已选便签', body: '已经加入当前会话', updated: '2026-12-31T00:00:00.000Z' },
+    { id: 'trash', title: '垃圾便签', body: '不在候选里', trashed: true, updated: '2026-12-30T00:00:00.000Z' },
+    { id: 'title-match', title: '专项搜索', body: '标题命中', updated: '2026-12-02T00:00:00.000Z' },
+    { id: 'tag-match', title: '标签笔记', body: '标签命中', tags: ['专项搜索'], updated: '2026-12-10T00:00:00.000Z' },
+    { id: 'body-match', title: '正文笔记', body: '正文里写着专项搜索', updated: '2026-12-11T00:00:00.000Z' },
+    { id: 'multi-match', title: '专项 搜索 两词都在', body: '多词正文', updated: '2026-12-01T00:00:00.000Z' },
+    { id: 'missing-token', title: '专项记录', body: '只有第一个词', updated: '2026-12-12T00:00:00.000Z' },
+  );
+
+  const recent = api.noteSearchRows(notes, ['selected'], '', 10);
+  assert.equal(recent.length, 10);
+  assert.equal(recent[0].id, 'note-13', 'empty query lists the latest available notes first');
+  assert.ok(recent.every((row) => row.id !== 'selected' && row.id !== 'trash'));
+  assert.equal(new Set(recent.map((row) => row.id)).size, 10);
+
+  const matched = api.noteSearchRows(notes, ['selected'], '专项搜索', 10);
+  assert.deepEqual(matched.map((row) => row.id).slice(0, 3), ['title-match', 'tag-match', 'body-match']);
+  assert.ok(matched.every((row) => row.id !== 'selected' && row.id !== 'trash'));
+  assert.ok(matched.every((row) => row.title.includes('专项搜索') || row.snippet.includes('专项搜索') || row.id === 'multi-match'));
+  assert.ok(matched.some((row) => row.id === 'title-match'));
+  assert.ok(matched.find((row) => row.id === 'body-match').snippet.includes('专项搜索'));
+
+  const multi = api.noteSearchRows(notes, [], '专项 搜索', 10);
+  assert.ok(multi.some((row) => row.id === 'multi-match'), 'all whitespace-separated tokens must match');
+  assert.ok(!multi.some((row) => row.id === 'missing-token'), 'a note missing one token is excluded');
+  assert.equal(api.noteSearchRows(notes, [], '完全不存在的关键词', 10).length, 0);
+});
+
 try {
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 } catch { /* Windows may briefly hold a file from a watcher */ }
