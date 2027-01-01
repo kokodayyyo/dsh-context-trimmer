@@ -373,6 +373,7 @@ export class NotesStore {
       }
       // A new note must get a non-colliding file/ID.
       let fileName = existing ? existing.fileName : noteFileName(candidate);
+      let renamePlan = null;
       if (!existing) {
         let attempts = 0;
         while (attempts < 8) {
@@ -388,11 +389,50 @@ export class NotesStore {
           attempts += 1;
         }
         if (attempts >= 8) throw new NotesError('无法生成唯一便签文件名', 'write-failed');
+      } else {
+        // Blank or punctuation-only titles create the `note--<id>.md` fallback.
+        // Once the note gets a meaningful title, rename it to the normal
+        // `标题--<id>.md` shape. Existing titled notes keep their filename so
+        // external links and sync references stay stable.
+        const placeholder = noteFileName({ title: '', id: existing.id });
+        const desired = noteFileName(candidate);
+        if (existing.fileName === placeholder && desired !== placeholder) {
+          const from = path.join(this.folder, existing.fileName);
+          const to = path.join(this.folder, desired);
+          let taken = false;
+          try { await fs.access(to); taken = true; } catch (error) {
+            if (error && error.code !== 'ENOENT') throw error;
+          }
+          if (taken) throw new NotesError(`目标文件名已存在：${desired}`, 'already-exists');
+          renamePlan = { from, to };
+          fileName = desired;
+        }
       }
       const record = { ...candidate, fileName };
-      await this.writeAtomic(this.pathFor(record), serializeMarkdownNote(candidate));
+      const serialized = serializeMarkdownNote(candidate);
+      if (renamePlan) {
+        const renameError = await retryTransient(
+          () => fs.rename(renamePlan.from, renamePlan.to),
+          DEFAULT_REPLACE_DELAYS,
+        );
+        if (renameError) {
+          throw new NotesError(`便签文件名更新失败：${errorText(renameError)}`, 'rename-failed');
+        }
+        try {
+          await this.writeAtomic(renamePlan.to, serialized);
+        } catch (error) {
+          await retryTransient(
+            () => fs.rename(renamePlan.to, renamePlan.from),
+            DEFAULT_REPLACE_DELAYS,
+          );
+          throw error;
+        }
+      } else {
+        await this.writeAtomic(this.pathFor(record), serialized);
+      }
       this.notes.set(record.id, record);
-      this.errors = this.errors.filter((error) => error.file !== fileName);
+      this.errors = this.errors.filter((error) => error.file !== fileName
+        && (!existing || error.file !== existing.fileName));
       return cloneNote(record);
     });
   }

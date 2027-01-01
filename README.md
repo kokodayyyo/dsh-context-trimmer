@@ -20,7 +20,7 @@ DeepSeek Harness 插件：管理会话上下文，附带一个 Markdown 便签�
 - 把便签作为每轮运行时上下文注入，或一次性引用到对话输入框；
 - 只改模型可见的派生上下文（surface），**不删除原始会话日志**。
 
-当前版本 `2.10.1`，Host 构建号 `b32-summary-030`。
+当前版本 `2.10.2`，Host 构建号 `b32-summary-030`。
 
 要求 DSH ≥ `0.3.0-rc.1`，当前在 `0.4.0-rc.1` 上验证通过。
 
@@ -77,7 +77,7 @@ dsh plugin --profile web add github:kokodayyyo/dsh-context-trimmer
 
 左侧栏「便签」进入独立页面。首次使用先选择保存便签的文件夹。
 
-- 每张便签是一个 Markdown 文件，frontmatter 保存标题、颜色、状态、标签、置顶等字段。
+- 每张便签是一个 Markdown 文件，frontmatter 保存标题、颜色、状态、标签、置顶等字段。空标题新建时暂用 `note--<id>.md`，首次写入有效标题后会自动重命名为 `标题--<id>.md`；已命名便签后续改标题不会改文件名。
 - 便签板显示待办便签，按创建时间倒序，置顶优先；支持换色、编辑、置顶、删除、清单勾选、待办/已完成切换。
 - 已完成便签进入右侧归档侧栏，按完成日期分组，置顶便签单独在最前；支持搜索、删除和转回待办。
 - 左侧「垃圾桶」可恢复或彻底删除便签。
@@ -118,7 +118,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 & 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
 ```
 
-当前预期：合成 `99/99 passed`，真实模块 `13/13 passed`。
+当前预期：合成 `100/100 passed`，真实模块 `13/13 passed`。
 
 | 文件 | 作用 |
 | --- | --- |

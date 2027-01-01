@@ -3182,6 +3182,84 @@ await test('notes: folder is required, Markdown files round-trip, and trash/purg
   assert.equal(reloaded.notes.length, 0);
 });
 
+await test('notes: blank-created notes rename to a titled filename once a meaningful title is saved', async () => {
+  const b = notesBench();
+  await b.readyServices();
+  await notesRoute(b, 'folder', { path: b.workspace.folder });
+  const folder = b.workspace.folder;
+  const fileOf = (name) => path.join(folder, name);
+
+  const blank = await notesRoute(b, 'save', {
+    note: { title: '', kind: 'text', status: 'todo', color: 'yellow', pinned: false, tags: ['待办'], body: '' },
+  });
+  assert.equal(blank.ok, true, blank.error && blank.error.message);
+  const id = blank.note.id;
+  const placeholder = `note--${id}.md`;
+  assert.equal(fs.existsSync(fileOf(placeholder)), true);
+
+  const titled = await notesRoute(b, 'save', {
+    note: { id, title: '测试便签', body: '正文内容' },
+    expectedUpdated: blank.note.updated,
+  });
+  assert.equal(titled.ok, true, titled.error && titled.error.message);
+  const renamed = `测试便签--${id}.md`;
+  assert.equal(fs.existsSync(fileOf(renamed)), true);
+  assert.equal(fs.existsSync(fileOf(placeholder)), false);
+  const raw = fs.readFileSync(fileOf(renamed), 'utf8');
+  assert.match(raw, /title: 测试便签/);
+  assert.match(raw, /正文内容/);
+  const listed = await notesRoute(b, 'list');
+  assert.equal(listed.notes.length, 1, 'renaming must not duplicate the note');
+  assert.equal(listed.notes[0].id, id);
+  assert.equal(listed.notes[0].title, '测试便签');
+  const reloaded = notesBench({ workspace: b.workspace });
+  const afterReload = await notesRoute(reloaded, 'list');
+  assert.equal(afterReload.notes.find((note) => note.id === id).title, '测试便签');
+
+  // A punctuation-only title keeps the placeholder, then a real title heals it.
+  const blank2 = await notesRoute(b, 'save', { note: { title: '   ', body: '待补标题' } });
+  const id2 = blank2.note.id;
+  const placeholder2 = `note--${id2}.md`;
+  const punct = await notesRoute(b, 'save', {
+    note: { id: id2, title: '！！！', body: '待补标题' },
+    expectedUpdated: blank2.note.updated,
+  });
+  assert.equal(punct.ok, true, punct.error && punct.error.message);
+  assert.equal(fs.existsSync(fileOf(placeholder2)), true);
+  const healed = await notesRoute(b, 'save', {
+    note: { id: id2, title: '恢复标题', body: '待补标题' },
+    expectedUpdated: punct.note.updated,
+  });
+  assert.equal(healed.ok, true, healed.error && healed.error.message);
+  assert.equal(fs.existsSync(fileOf(`恢复标题--${id2}.md`)), true);
+  assert.equal(fs.existsSync(fileOf(placeholder2)), false);
+
+  // A future title edit on an already-titled note keeps its established filename.
+  const retitled = await notesRoute(b, 'save', {
+    note: { id, title: '新标题', body: '正文内容' },
+    expectedUpdated: titled.note.updated,
+  });
+  assert.equal(retitled.ok, true, retitled.error && retitled.error.message);
+  assert.equal(fs.existsSync(fileOf(renamed)), true, 'existing external links keep the original filename');
+  assert.equal(fs.existsSync(fileOf(`新标题--${id}.md`)), false);
+
+  // Never overwrite another file at the desired name.
+  const blank3 = await notesRoute(b, 'save', { note: { title: '', body: '冲突前正文' } });
+  const id3 = blank3.note.id;
+  const placeholder3 = `note--${id3}.md`;
+  const conflictName = `冲突标题--${id3}.md`;
+  fs.writeFileSync(fileOf(conflictName), 'external target', 'utf8');
+  const placeholderBefore = fs.readFileSync(fileOf(placeholder3), 'utf8');
+  const conflict = await notesRoute(b, 'save', {
+    note: { id: id3, title: '冲突标题', body: '不应写入' },
+    expectedUpdated: blank3.note.updated,
+  });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error.message, /目标文件名已存在/);
+  assert.equal(fs.readFileSync(fileOf(conflictName), 'utf8'), 'external target');
+  assert.equal(fs.readFileSync(fileOf(placeholder3), 'utf8'), placeholderBefore, 'conflict leaves the original file untouched');
+});
+
 await test('notes: selection is per-session, bounded to five, and forced into runtime context', async () => {
   const b = notesBench();
   await b.readyServices();
