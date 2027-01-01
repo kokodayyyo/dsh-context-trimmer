@@ -1020,16 +1020,29 @@ async function loadClientPlugin() {
       },
     },
   };
+  const hookState = { values: [], index: 0 };
   const React = {
     createElement: (...args) => ({ args }),
     Fragment: 'Fragment',
-    useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
+    useState: (value) => {
+      const index = hookState.index++;
+      if (!(index in hookState.values)) {
+        hookState.values[index] = typeof value === 'function' ? value() : value;
+      }
+      return [hookState.values[index], (next) => {
+        hookState.values[index] = typeof next === 'function' ? next(hookState.values[index]) : next;
+      }];
+    },
     useEffect: () => {},
     useMemo: (fn) => fn(),
     useCallback: (fn) => fn,
     useRef: (value) => ({ current: value }),
-    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+        useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    __resetHooks: () => { hookState.values = []; hookState.index = 0; },
+    __beginRender: () => { hookState.index = 0; },
   };
+  const MarkdownText = (props) => ({ type: 'markdown-text', props });
+  const MarkdownDelegateProvider = (props) => ({ type: 'markdown-delegate-provider', props });
   await import(CLIENT);
   const main = registrations.get(ENTRY_KEY);
   assert.ok(main, 'frontend/client.js must register the entry module with the module loader');
@@ -1069,6 +1082,7 @@ async function loadClientPlugin() {
     assert.ok(reg, `missing registered factory for ${fileName}`);
     const requireChunk = (name) => {
       if (name === 'react') return React;
+      if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return { MarkdownText, MarkdownDelegateProvider };
       if (name.startsWith('./')) return materialize(name.slice(2));
       throw new Error(`unexpected chunk require: ${name}`);
     };
@@ -1083,6 +1097,7 @@ async function loadClientPlugin() {
     throw new Error('unexpected require: ' + name);
   });
   clientPlugin.__notes = notesExports;
+  clientPlugin.__react = React;
   clientPlugin.__chunkFiles = [...arrived].sort();
   return clientPlugin;
 }
@@ -3087,6 +3102,29 @@ const noteProvider = (bench, session = bench.session) => {
   return definition.text({ agent: { session } });
 };
 
+function collectReactNodes(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const item of node) collectReactNodes(item, out);
+    return out;
+  }
+  if (node && typeof node === 'object' && Array.isArray(node.args)) {
+    out.push(node);
+    for (const child of node.args.slice(2)) collectReactNodes(child, out);
+  }
+  return out;
+}
+
+function reactNodeText(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(reactNodeText).join('');
+  if (node && Array.isArray(node.args)) {
+    const props = node.args[1] || {};
+    return reactNodeText(props.children) + node.args.slice(2).map(reactNodeText).join('');
+  }
+  return '';
+}
+
 const callNoteTool = (bench, args, signal = new AbortController().signal) => bench.noteTool.def.execute(args, {
   agent: { session: bench.session },
   signal,
@@ -3258,6 +3296,125 @@ await test('notes: blank-created notes rename to a titled filename once a meanin
   assert.match(conflict.error.message, /目标文件名已存在/);
   assert.equal(fs.readFileSync(fileOf(conflictName), 'utf8'), 'external target');
   assert.equal(fs.readFileSync(fileOf(placeholder3), 'utf8'), placeholderBefore, 'conflict leaves the original file untouched');
+});
+
+await test('notes: editor switches between rendered reading and raw Markdown editing; backdrop no longer saves/closes', async () => {
+  const plugin = await loadClientPlugin();
+  const modals = plugin.__notes && plugin.__notes.__modalTest;
+  const React = plugin.__react;
+  assert.ok(modals && React, 'modal test hooks and the hook-aware test React must be exposed');
+  assert.equal(modals.__hasMarkdownText(), true, 'the test module table provides the shared Markdown renderer');
+  const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  assert.ok((pkg.dsh.client.external || []).includes('@deepseek-ai/dsh-client-ui-primitives/client'),
+    'the client manifest must declare the shared Markdown renderer as an external module');
+  assert.equal(modals.defaultEditorMode({ title: '', body: '   ' }), 'edit');
+  assert.equal(modals.defaultEditorMode({ title: '标题', body: '' }), 'read');
+  assert.equal(modals.defaultEditorMode({ title: '', body: '正文' }), 'read');
+
+  const draft = {
+    id: 'n-modal', title: '测试标题', kind: 'text', status: 'todo', color: 'yellow',
+    body: '# 一级标题\n\n**粗体** 与 `code`', tags: ['测试'], pinned: false,
+    created: '2026-12-27T10:00:00.000Z', completed: null, trashed: false,
+  };
+  let closed = 0;
+  const props = {
+    draft, saveError: '', onChange: () => {}, onStatus: () => {}, onColor: () => {},
+    onPin: () => {}, onDelete: () => {}, onClose: () => { closed += 1; },
+  };
+  const render = (p) => {
+    React.__beginRender();
+    return collectReactNodes([modals.EditorModal(p)]);
+  };
+  const byProp = (nodes, key, value) => nodes.find((node) => node.args[1] && node.args[1][key] === value);
+  const modeButtons = (nodes) => nodes.filter((node) => node.args[0] === 'button'
+    && String((node.args[1] || {}).className || '').includes('note-mode-btn'));
+
+  React.__resetHooks();
+  let nodes = render(props);
+  let backdrop = byProp(nodes, 'id', 'editorBackdrop');
+  assert.ok(backdrop);
+  assert.equal(backdrop.args[1].onClick, undefined, 'clicking the editor backdrop must not close the note');
+  assert.ok(nodes.some((node) => node.args[0] === 'h2' && reactNodeText(node) === '测试标题'));
+  assert.ok(nodes.some((node) => typeof node.args[0] === 'function' && node.args[0].name === 'ReadMarkdown'
+    && node.args[1] && node.args[1].text === draft.body), 'read mode renders the full Markdown body');
+  assert.equal(nodes.some((node) => node.args[0] === 'textarea'), false, 'read mode has no raw Markdown textarea');
+  assert.equal(byProp(nodes, 'id', 'modalTitleInput'), undefined, 'read mode has no title input');
+  assert.equal(byProp(nodes, 'id', 'modalTypeTabs'), undefined, 'read mode does not switch note types');
+  assert.equal(byProp(nodes, 'id', 'modalTagInput'), undefined, 'read mode has no tag editor');
+  assert.equal(nodes.some((node) => node.args[1] && node.args[1]['data-rm-tag'] !== undefined), false);
+  let mode = modeButtons(nodes);
+  assert.equal(mode.length, 2);
+  assert.equal(reactNodeText(mode[0]), '阅读');
+  assert.equal(reactNodeText(mode[1]), '编辑');
+  assert.equal(mode[0].args[1]['aria-pressed'], 'true');
+  assert.equal(mode[1].args[1]['aria-pressed'], 'false');
+  const closeBtn = byProp(nodes, 'id', 'modalCloseBtn');
+  assert.ok(closeBtn);
+  closeBtn.args[1].onClick();
+  assert.equal(closed, 1, 'the explicit close button still closes the note');
+
+  // Clicking 编辑 keeps the same draft and switches to raw Markdown editing.
+  mode[1].args[1].onClick();
+  nodes = render(props);
+  mode = modeButtons(nodes);
+  assert.equal(mode[0].args[1]['aria-pressed'], 'false');
+  assert.equal(mode[1].args[1]['aria-pressed'], 'true');
+  assert.ok(nodes.some((node) => node.args[0] === 'textarea' && node.args[1].value === draft.body), 'edit mode shows raw Markdown');
+  assert.equal(byProp(nodes, 'id', 'modalTitleInput').args[1].value, draft.title);
+  assert.ok(byProp(nodes, 'id', 'modalTypeTabs'));
+  backdrop = byProp(nodes, 'id', 'editorBackdrop');
+  assert.equal(backdrop.args[1].onClick, undefined, 'the backdrop stays inert in edit mode too');
+
+  // New empty notes still open directly in edit mode.
+  React.__resetHooks();
+  nodes = render({
+    ...props,
+    draft: { ...draft, id: 'n-empty', title: '', body: '' },
+  });
+  assert.ok(nodes.some((node) => node.args[0] === 'textarea'), 'an empty new note opens in edit mode');
+  assert.ok(byProp(nodes, 'id', 'modalTitleInput'));
+  assert.equal(modeButtons(nodes)[1].args[1]['aria-pressed'], 'true');
+
+  // Checklist read mode shows rendered rows, not editable checklist controls.
+  React.__resetHooks();
+  nodes = render({
+    ...props,
+    draft: { ...draft, id: 'n-check', title: '清单', kind: 'checklist', body: '- [x] 完成\n- [ ] 待办' },
+  });
+  assert.equal(nodes.some((node) => node.args[0] === 'textarea'), false);
+  assert.equal(byProp(nodes, 'id', 'modalChecklist'), undefined);
+  const checklistText = nodes.map(reactNodeText).join('|');
+  assert.match(checklistText, /完成/);
+  assert.match(checklistText, /待办/);
+
+  // The shared Markdown renderer is actually selected when available.
+  const readTree = collectReactNodes([modals.ReadMarkdown({ text: draft.body, variant: 'body' })]);
+  assert.ok(readTree.some((node) => typeof node.args[0] === 'function' && node.args[0].name === 'MarkdownText'
+    && node.args[1] && node.args[1].text === draft.body && node.args[1].omitHtml === true));
+  assert.ok(readTree.some((node) => typeof node.args[0] === 'function' && node.args[0].name === 'MarkdownDelegateProvider'
+    && typeof node.args[1].openExternalLink === 'function'), 'links open through the Markdown delegate instead of navigating the app');
+
+  // Other confirmation/setup dialogs keep backdrop dismissal.
+  let folderClosed = 0;
+  const folderNodes = collectReactNodes([modals.FolderModal({
+    folder: '', folderDraft: '', folderError: '', folderBusy: false, serverWarning: '', fileErrors: [],
+    onDraftChange: () => {}, onPick: () => {}, onApply: () => {}, onClose: () => { folderClosed += 1; },
+  })]);
+  const folderBackdrop = byProp(folderNodes, 'id', 'folderBackdrop');
+  assert.ok(folderBackdrop);
+  const sameFolderEvent = {};
+  folderBackdrop.args[1].onClick({ target: sameFolderEvent, currentTarget: sameFolderEvent });
+  assert.equal(folderClosed, 1, 'folder setup may still close by clicking outside');
+
+  let purgeCancelled = 0;
+  const purgeNodes = collectReactNodes([modals.PurgeModal({
+    note: { title: '测试' }, busy: false, onCancel: () => { purgeCancelled += 1; }, onConfirm: () => {},
+  })]);
+  const purgeBackdrop = byProp(purgeNodes, 'id', 'purgeBackdrop');
+  assert.ok(purgeBackdrop);
+  const samePurgeEvent = {};
+  purgeBackdrop.args[1].onClick({ target: samePurgeEvent, currentTarget: samePurgeEvent });
+  assert.equal(purgeCancelled, 1, 'purge confirmation may still close by clicking outside');
 });
 
 await test('notes: selection is per-session, bounded to five, and forced into runtime context', async () => {

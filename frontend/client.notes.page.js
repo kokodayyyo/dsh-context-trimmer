@@ -26,7 +26,8 @@ window.__ModuleLoader__.load({
     const { Icon, StatusSwitch, statusTag, highlightText } = require('./client.notes.ui.js');
     const { useNotesWorkspace } = require('./client.notes.data.js');
     const { BoardNoteCard, TrashNoteCard } = require('./client.notes.cards.js');
-    const { EditorModal, FolderModal, PurgeModal } = require('./client.notes.modals.js');
+    const modalExports = require('./client.notes.modals.js');
+    const { EditorModal, FolderModal, PurgeModal } = modalExports;
     const { NOTES_CSS } = require('./client.notes.styles.js');
 
     function NotesPage({ ctx, workspaceRef }) {
@@ -301,6 +302,6 @@ window.__ModuleLoader__.load({
       );
     }
 
-    return { NotesPage };
+    return { NotesPage, __modalTest: modalExports.__test };
   },
 });

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-context-trimmer",
-  "version": "2.10.2",
+  "version": "2.11.0",
   "description": "Context Trimmer for DSH: trim conversation context and keep folder-backed Markdown sticky notes as forced per-session context.",
   "private": true,
   "type": "module",
@@ -31,6 +31,9 @@
     "client": {
       "platform": "web",
       "immediately": true,
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives/client"
+      ],
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-sidebar-right"

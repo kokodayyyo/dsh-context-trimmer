@@ -11,24 +11,61 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const { useEffect, useRef, useState } = React;
+    let MarkdownText = null;
+    let MarkdownDelegateProvider = null;
+    try {
+      const primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
+      if (primitives && primitives.MarkdownText) MarkdownText = primitives.MarkdownText;
+      if (primitives && primitives.MarkdownDelegateProvider) MarkdownDelegateProvider = primitives.MarkdownDelegateProvider;
+    } catch { /* fallback below */ }
+    const MARKDOWN_LABELS = {
+      code: { copyLabel: '复制代码', copiedLabel: '已复制' },
+      footnotes: '脚注',
+    };
     const {
       COLOR_META, TYPE_META, noteTags, parseTasks, serializeTasks,
       parseCodeBody, composeCodeBody, formatShortTime,
     } = require('./client.notes.shared.js');
     const { Icon, StatusSwitch, statusTag } = require('./client.notes.ui.js');
 
+    function defaultEditorMode(draft) {
+      const title = String((draft && draft.title) || '').trim();
+      const body = String((draft && draft.body) || '').trim();
+      return title === '' && body === '' ? 'edit' : 'read';
+    }
+
+    function ReadMarkdown({ text, variant }) {
+      if (!MarkdownText) {
+        return h('pre', { className: 'note-read-fallback' }, text);
+      }
+      const body = h('div', { className: 'note-read-markdown' },
+        h(MarkdownText, { text, labels: MARKDOWN_LABELS, variant: variant || 'body', omitHtml: true }),
+      );
+      if (!MarkdownDelegateProvider) return body;
+      return h(MarkdownDelegateProvider, {
+        openExternalLink: (href) => {
+          if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(href, '_blank', 'noopener,noreferrer');
+          }
+        },
+      }, body);
+    }
+
     function EditorModal({ draft, saveError, onChange, onStatus, onColor, onPin, onDelete, onClose }) {
+      const [mode, setMode] = useState(() => defaultEditorMode(draft));
       const [tagInput, setTagInput] = useState('');
       const [newTaskText, setNewTaskText] = useState('');
       const titleInputRef = useRef(null);
       const addInputRef = useRef(null);
+      const isRead = mode === 'read';
 
       useEffect(() => {
+        if (isRead) return undefined;
         const timer = setTimeout(() => {
           try { if (titleInputRef.current) titleInputRef.current.focus(); } catch { /* ignore */ }
         }, 140);
         return () => clearTimeout(timer);
-      }, []);
+      }, [isRead]);
 
       function changeKind(nextKind) {
         if (!draft || draft.kind === nextKind) return;
@@ -92,9 +129,8 @@ window.__ModuleLoader__.load({
       const doneCount = tasks.filter((item) => item.done).length;
       return h('div', {
         className: 'modal-backdrop open', id: 'editorBackdrop', 'aria-hidden': 'false',
-        onClick: (event) => { if (event && event.target === event.currentTarget) onClose(); },
       },
-        h('div', { className: 'editor-modal note-editor-modal', id: 'editorModal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '编辑便签', 'data-color': draft.color || 'yellow' },
+        h('div', { className: 'editor-modal note-editor-modal', id: 'editorModal', role: 'dialog', 'aria-modal': 'true', 'aria-label': isRead ? '阅读便签' : '编辑便签', 'data-color': draft.color || 'yellow', 'data-mode': mode },
           h('div', { className: 'modal-head' },
             h('div', { className: 'modal-head-left' },
               statusTag(draft.status),
@@ -106,8 +142,18 @@ window.__ModuleLoader__.load({
                 }))),
             ),
             h('div', { className: 'modal-head-right' },
+              h('div', { className: 'note-mode-switch', role: 'group', 'aria-label': '便签模式' },
+                h('button', {
+                  type: 'button', className: 'note-mode-btn' + (isRead ? ' active' : ''), 'aria-pressed': isRead ? 'true' : 'false',
+                  title: '阅读模式：渲染 Markdown', onClick: () => setMode('read'),
+                }, '阅读'),
+                h('button', {
+                  type: 'button', className: 'note-mode-btn' + (!isRead ? ' active' : ''), 'aria-pressed': !isRead ? 'true' : 'false',
+                  title: '编辑模式：显示 Markdown 原始标记', onClick: () => setMode('edit'),
+                }, '编辑'),
+              ),
               h('button', { type: 'button', className: 'icon-btn', id: 'modalPinBtn', title: draft.pinned ? '取消置顶' : '置顶', style: { width: 30, height: 30, color: draft.pinned ? 'var(--n-dot)' : undefined }, onClick: onPin }, h(Icon, { name: 'pin', size: 14.5 })),
-              h('button', { type: 'button', className: 'icon-btn', id: 'modalCloseBtn', title: '关闭弹窗 (ESC)', 'aria-label': '关闭编辑弹窗', style: { width: 30, height: 30 }, onClick: onClose }, h(Icon, { name: 'x', size: 16 })),
+              h('button', { type: 'button', className: 'icon-btn', id: 'modalCloseBtn', title: '关闭弹窗 (ESC)', 'aria-label': '关闭便签弹窗', style: { width: 30, height: 30 }, onClick: onClose }, h(Icon, { name: 'x', size: 16 })),
             ),
           ),
           h('div', { className: 'modal-ctrl-strip' },
@@ -117,69 +163,96 @@ window.__ModuleLoader__.load({
                 ? `完成于 ${formatShortTime(draft.completed || new Date().toISOString())}`
                 : `创建于 ${formatShortTime(draft.created)}`),
             ),
-            h('div', { className: 'type-tabs', id: 'modalTypeTabs', role: 'tablist', 'aria-label': '便签类型' }, TYPE_META.map((type) =>
-              h('button', { key: type.key, type: 'button', role: 'tab', 'aria-selected': draft.kind === type.key ? 'true' : 'false', className: 'type-tab' + (draft.kind === type.key ? ' active' : ''), 'data-type': type.key, onClick: () => changeKind(type.key) }, type.label))),
+            isRead
+              ? null
+              : h('div', { className: 'type-tabs', id: 'modalTypeTabs', role: 'tablist', 'aria-label': '便签类型' }, TYPE_META.map((type) =>
+                  h('button', { key: type.key, type: 'button', role: 'tab', 'aria-selected': draft.kind === type.key ? 'true' : 'false', className: 'type-tab' + (draft.kind === type.key ? ' active' : ''), 'data-type': type.key, onClick: () => changeKind(type.key) }, type.label))),
           ),
           h('div', { className: 'modal-body' },
-            h('input', {
-              ref: titleInputRef, type: 'text', className: 'modal-title-input', id: 'modalTitleInput', placeholder: '输入便签标题…', value: draft.title || '', maxLength: 200, 'aria-label': '便签标题',
-              onChange: (event) => onChange({ title: event && event.target ? event.target.value : '' }),
-            }),
-            draft.kind === 'checklist'
-              ? h('div', { className: 'modal-checklist', id: 'modalChecklist' },
-                  h('div', { className: 'mc-progress', id: 'mcProgress' }, `清单进度：${doneCount} / ${tasks.length}`),
-                  tasks.map((item, idx) => h('div', { key: idx, className: 'mc-item' + (item.done ? ' done' : ''), 'data-idx': idx },
-                    h('span', { className: 'check-box', 'data-mc-toggle': idx, style: { marginTop: 0, cursor: 'pointer', ...(item.done ? { background: 'var(--n-dot)', borderColor: 'var(--n-dot)' } : {}) }, onClick: () => toggleModalTask(idx) },
-                      h('svg', { viewBox: '0 0 12 12', fill: 'none', style: item.done ? { opacity: 1, transform: 'scale(1)' } : undefined }, h('path', { d: 'M2.5 6.2 5 8.6 9.6 3.5', strokeLinecap: 'round', strokeLinejoin: 'round' })),
-                    ),
-                    h('input', { type: 'text', value: item.text, placeholder: '输入待办项…', 'aria-label': `清单项 ${idx + 1}`, onChange: (event) => updateTaskText(idx, event && event.target ? event.target.value : '') }),
-                    h('button', { type: 'button', className: 'mc-del', title: '移除该项', 'aria-label': `移除清单项 ${idx + 1}`, 'data-mc-del': idx, onClick: () => removeModalTask(idx) }, h(Icon, { name: 'x', size: 13 })),
-                  )),
-                  h('div', { className: 'mc-add-row' },
-                    h('input', {
-                      ref: addInputRef, type: 'text', className: 'mc-add-input', id: 'mcAddInput', placeholder: '输入新的清单项，按回车添加…', value: newTaskText, 'aria-label': '添加新的清单项',
-                      onChange: (event) => setNewTaskText(event && event.target ? event.target.value : ''),
-                      onKeyDown: (event) => { if (event && event.key === 'Enter') { event.preventDefault(); addTaskFromInput(); } },
-                    }),
-                    h('button', { type: 'button', className: 'btn-primary', id: 'mcAddBtn', style: { height: '36px', borderRadius: '10px' }, onClick: addTaskFromInput }, '添加'),
-                  ),
+            isRead
+              ? h(React.Fragment, null,
+                  h('h2', { className: 'note-read-title' }, draft.title || '未命名便签'),
+                  draft.kind === 'checklist'
+                    ? h('div', { className: 'note-read-checklist' },
+                        h('div', { className: 'mc-progress' }, `清单进度：${doneCount} / ${tasks.length}`),
+                        tasks.map((item, idx) => h('div', { key: idx, className: 'note-read-check-item' + (item.done ? ' done' : '') },
+                          h('span', { className: 'check-box', 'aria-hidden': 'true', style: { marginTop: 0, ...(item.done ? { background: 'var(--n-dot)', borderColor: 'var(--n-dot)' } : {}) } },
+                            item.done ? h('svg', { viewBox: '0 0 12 12', fill: 'none', style: { opacity: 1, transform: 'scale(1)' } }, h('path', { d: 'M2.5 6.2 5 8.6 9.6 3.5', strokeLinecap: 'round', strokeLinejoin: 'round' })) : null,
+                          ),
+                          h('span', { className: 'note-read-check-text' }, item.text || '（空项）'),
+                        )),
+                      )
+                    : h('div', { className: 'note-read-body' + (draft.kind === 'quote' ? ' is-quote' : '') },
+                        String(draft.body || '').trim() !== ''
+                          ? h(ReadMarkdown, { text: draft.body || '', variant: 'body' })
+                          : h('div', { className: 'note-read-empty' }, '暂无内容，点击「编辑」开始记录。'),
+                      ),
                 )
-              : draft.kind === 'code'
-                ? (() => {
-                    const parsed = parseCodeBody(draft.body);
-                    return h('div', { className: 'modal-code-wrap', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-                      h('textarea', {
-                        className: 'modal-textarea', id: 'modalContentInput', placeholder: '补充代码说明…', value: parsed.intro, maxLength: 7900, 'aria-label': '便签代码说明', style: { minHeight: '66px' },
-                        onChange: (event) => onChange({ body: composeCodeBody(event && event.target ? event.target.value : '', parsed.code) }),
-                      }),
-                      h('textarea', {
-                        className: 'modal-code-textarea', id: 'modalCodeInput', spellCheck: false, placeholder: '// 在此粘贴或编辑代码片段…', value: parsed.code, maxLength: 8000, 'aria-label': '便签代码片段',
-                        onChange: (event) => onChange({ body: composeCodeBody(parsed.intro, event && event.target ? event.target.value : '') }),
-                      }),
-                    );
-                  })()
-                : draft.kind === 'quote'
-                  ? h('div', { className: 'modal-quote-wrap' },
-                      h('textarea', {
-                        className: 'modal-textarea', id: 'modalQuoteInput', placeholder: '输入摘录或引用金句…', value: draft.body || '', maxLength: 8000, 'aria-label': '便签引用正文',
-                        onChange: (event) => onChange({ body: event && event.target ? event.target.value : '' }),
-                      }),
-                    )
-                  : h('textarea', {
-                      className: 'modal-textarea', id: 'modalContentInput', placeholder: '在这里写下详细内容…', value: draft.body || '', maxLength: 8000, 'aria-label': '便签正文',
-                      onChange: (event) => onChange({ body: event && event.target ? event.target.value : '' }),
-                    }),
-            h('div', { className: 'modal-tags-editor', id: 'modalTagsEditor' },
-              noteTags(draft).map((tag, idx) => h('span', { key: idx, className: 'modal-tag-chip' },
-                '#' + tag,
-                h('button', { type: 'button', title: '删除标签', 'aria-label': `删除标签 #${tag}`, 'data-rm-tag': idx, onClick: () => removeTag(idx) }, '×'),
-              )),
-              h('input', {
-                type: 'text', className: 'modal-tag-input', id: 'modalTagInput', placeholder: '+ 标签（回车）', value: tagInput, 'aria-label': '添加标签',
-                onChange: (event) => setTagInput(event && event.target ? event.target.value : ''),
-                onKeyDown: (event) => { if (event && event.key === 'Enter') { event.preventDefault(); addTagFromInput(); } },
-              }),
-            ),
+              : h(React.Fragment, null,
+                  h('input', {
+                    ref: titleInputRef, type: 'text', className: 'modal-title-input', id: 'modalTitleInput', placeholder: '输入便签标题…', value: draft.title || '', maxLength: 200, 'aria-label': '便签标题',
+                    onChange: (event) => onChange({ title: event && event.target ? event.target.value : '' }),
+                  }),
+                  draft.kind === 'checklist'
+                    ? h('div', { className: 'modal-checklist', id: 'modalChecklist' },
+                        h('div', { className: 'mc-progress', id: 'mcProgress' }, `清单进度：${doneCount} / ${tasks.length}`),
+                        tasks.map((item, idx) => h('div', { key: idx, className: 'mc-item' + (item.done ? ' done' : ''), 'data-idx': idx },
+                          h('span', { className: 'check-box', 'data-mc-toggle': idx, style: { marginTop: 0, cursor: 'pointer', ...(item.done ? { background: 'var(--n-dot)', borderColor: 'var(--n-dot)' } : {}) }, onClick: () => toggleModalTask(idx) },
+                            h('svg', { viewBox: '0 0 12 12', fill: 'none', style: item.done ? { opacity: 1, transform: 'scale(1)' } : undefined }, h('path', { d: 'M2.5 6.2 5 8.6 9.6 3.5', strokeLinecap: 'round', strokeLinejoin: 'round' })),
+                          ),
+                          h('input', { type: 'text', value: item.text, placeholder: '输入待办项…', 'aria-label': `清单项 ${idx + 1}`, onChange: (event) => updateTaskText(idx, event && event.target ? event.target.value : '') }),
+                          h('button', { type: 'button', className: 'mc-del', title: '移除该项', 'aria-label': `移除清单项 ${idx + 1}`, 'data-mc-del': idx, onClick: () => removeModalTask(idx) }, h(Icon, { name: 'x', size: 13 })),
+                        )),
+                        h('div', { className: 'mc-add-row' },
+                          h('input', {
+                            ref: addInputRef, type: 'text', className: 'mc-add-input', id: 'mcAddInput', placeholder: '输入新的清单项，按回车添加…', value: newTaskText, 'aria-label': '添加新的清单项',
+                            onChange: (event) => setNewTaskText(event && event.target ? event.target.value : ''),
+                            onKeyDown: (event) => { if (event && event.key === 'Enter') { event.preventDefault(); addTaskFromInput(); } },
+                          }),
+                          h('button', { type: 'button', className: 'btn-primary', id: 'mcAddBtn', style: { height: '36px', borderRadius: '10px' }, onClick: addTaskFromInput }, '添加'),
+                        ),
+                      )
+                    : draft.kind === 'code'
+                      ? (() => {
+                          const parsed = parseCodeBody(draft.body);
+                          return h('div', { className: 'modal-code-wrap', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                            h('textarea', {
+                              className: 'modal-textarea', id: 'modalContentInput', placeholder: '补充代码说明…', value: parsed.intro, maxLength: 7900, 'aria-label': '便签代码说明', style: { minHeight: '66px' },
+                              onChange: (event) => onChange({ body: composeCodeBody(event && event.target ? event.target.value : '', parsed.code) }),
+                            }),
+                            h('textarea', {
+                              className: 'modal-code-textarea', id: 'modalCodeInput', spellCheck: false, placeholder: '// 在此粘贴或编辑代码片段…', value: parsed.code, maxLength: 8000, 'aria-label': '便签代码片段',
+                              onChange: (event) => onChange({ body: composeCodeBody(parsed.intro, event && event.target ? event.target.value : '') }),
+                            }),
+                          );
+                        })()
+                      : draft.kind === 'quote'
+                        ? h('div', { className: 'modal-quote-wrap' },
+                            h('textarea', {
+                              className: 'modal-textarea', id: 'modalQuoteInput', placeholder: '输入摘录或引用金句…', value: draft.body || '', maxLength: 8000, 'aria-label': '便签引用正文',
+                              onChange: (event) => onChange({ body: event && event.target ? event.target.value : '' }),
+                            }),
+                          )
+                        : h('textarea', {
+                            className: 'modal-textarea', id: 'modalContentInput', placeholder: '在这里写下详细内容…', value: draft.body || '', maxLength: 8000, 'aria-label': '便签正文',
+                            onChange: (event) => onChange({ body: event && event.target ? event.target.value : '' }),
+                          }),
+                ),
+            isRead
+              ? (noteTags(draft).length > 0 ? h('div', { className: 'modal-tags-editor is-read', id: 'modalTagsEditor' },
+                  noteTags(draft).map((tag, idx) => h('span', { key: idx, className: 'modal-tag-chip' }, '#' + tag)),
+                ) : null)
+              : h('div', { className: 'modal-tags-editor', id: 'modalTagsEditor' },
+                  noteTags(draft).map((tag, idx) => h('span', { key: idx, className: 'modal-tag-chip' },
+                    '#' + tag,
+                    h('button', { type: 'button', title: '删除标签', 'aria-label': `删除标签 #${tag}`, 'data-rm-tag': idx, onClick: () => removeTag(idx) }, '×'),
+                  )),
+                  h('input', {
+                    type: 'text', className: 'modal-tag-input', id: 'modalTagInput', placeholder: '+ 标签（回车）', value: tagInput, 'aria-label': '添加标签',
+                    onChange: (event) => setTagInput(event && event.target ? event.target.value : ''),
+                    onKeyDown: (event) => { if (event && event.key === 'Enter') { event.preventDefault(); addTagFromInput(); } },
+                  }),
+                ),
           ),
           h('div', { className: 'modal-foot' },
             h('div', { className: 'modal-foot-left' },
@@ -262,6 +335,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    return { EditorModal, FolderModal, PurgeModal };
+    return {
+      EditorModal, FolderModal, PurgeModal,
+      __test: { defaultEditorMode, EditorModal, FolderModal, PurgeModal, ReadMarkdown, __hasMarkdownText: () => Boolean(MarkdownText) },
+    };
   },
 });

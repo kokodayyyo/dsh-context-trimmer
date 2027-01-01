@@ -403,6 +403,11 @@ window.__ModuleLoader__.load({
       border-bottom: 1px solid color-mix(in srgb, var(--n-border) 80%, transparent); }
 .ctr-notes-root .modal-head-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .ctr-notes-root .modal-head-right { display: flex; align-items: center; gap: 4px; }
+.ctr-notes-root .note-mode-switch { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; padding: 2px; border-radius: 8px; background: color-mix(in srgb, var(--n-text) 7%, transparent); }
+.ctr-notes-root[data-theme="dark"] .note-mode-switch { background: rgba(0, 0, 0, 0.26); }
+.ctr-notes-root .note-mode-btn { padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 600; color: var(--n-sub); transition: all 0.16s ease; }
+.ctr-notes-root .note-mode-btn:hover { color: var(--n-text); }
+.ctr-notes-root .note-mode-btn.active { background: var(--surface-solid); color: var(--text-primary); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1); }
 .ctr-notes-root .modal-swatches { display: flex; align-items: center; gap: 6px; }
 .ctr-notes-root .modal-swatches .swatch-dot { width: 15px; height: 15px; }
 .ctr-notes-root .modal-ctrl-strip { padding: 10px 20px;
@@ -425,6 +430,19 @@ window.__ModuleLoader__.load({
 .ctr-notes-root .modal-title-input { width: 100%; font-size: 20px; font-weight: 700; line-height: 1.35;
       letter-spacing: -0.02em; color: var(--n-text); }
 .ctr-notes-root .modal-title-input::placeholder { color: var(--n-sub); opacity: 0.55; }
+.ctr-notes-root .note-read-title { margin: 0; color: var(--n-text); font-size: 20px; font-weight: 700; line-height: 1.35; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.ctr-notes-root .note-read-body { color: var(--n-text); font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
+.ctr-notes-root .note-read-body.is-quote { border-left: 3.5px solid var(--n-dot); padding-left: 14px; }
+.ctr-notes-root .note-read-markdown { min-width: 0; max-width: 100%; overflow-x: auto; }
+.ctr-notes-root .note-read-markdown pre { max-width: 100%; overflow-x: auto; }
+.ctr-notes-root .note-read-markdown img { max-width: 100%; height: auto; }
+.ctr-notes-root .note-read-markdown table { max-width: 100%; }
+.ctr-notes-root .note-read-fallback { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.7; }
+.ctr-notes-root .note-read-empty { padding: 18px 0; color: var(--n-sub); font-size: 12.5px; }
+.ctr-notes-root .note-read-checklist { display: flex; flex-direction: column; gap: 7px; }
+.ctr-notes-root .note-read-check-item { display: flex; align-items: flex-start; gap: 9px; padding: 6px 9px; border-radius: 9px; background: color-mix(in srgb, var(--surface-solid) 42%, transparent); border: 1px solid color-mix(in srgb, var(--n-border) 75%, transparent); }
+.ctr-notes-root .note-read-check-text { flex: 1; min-width: 0; color: var(--n-text); font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.ctr-notes-root .note-read-check-item.done .note-read-check-text { color: var(--n-sub); text-decoration: line-through; opacity: 0.78; }
 .ctr-notes-root .modal-textarea { width: 100%; min-height: 180px; font-size: 14px; line-height: 1.75;
       color: var(--n-text); padding: 2px 0; }
 .ctr-notes-root .modal-textarea::placeholder { color: var(--n-sub); opacity: 0.55; }
