@@ -228,7 +228,7 @@ window.__ModuleLoader__.load({
 .ctr-notes-root .board-empty-hint { position: absolute; top: 48%; left: 36%; transform: translate(-50%, -50%);
       text-align: center; color: var(--text-muted); font-size: 13.5px; line-height: 1.7;
       display: flex; flex-direction: column; align-items: center; gap: 10px; pointer-events: none; }
-.ctr-notes-root .sticky-note { position: absolute; width: 280px; border-radius: var(--radius-lg);
+.ctr-notes-root .sticky-note { position: absolute; box-sizing: border-box; width: 280px; height: 280px; border-radius: var(--radius-lg);
       background-color: var(--n-bg);
       background-image: radial-gradient(rgba(0,0,0,0.018) 1px, transparent 0), linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0) 42%);
       background-size: 10px 10px, 100% 100%;
@@ -246,7 +246,7 @@ window.__ModuleLoader__.load({
 @keyframes focusPulse { 0%, 100% { box-shadow: var(--shadow-note-hover); } 30%, 60% { box-shadow: 0 0 0 4px var(--n-dot), var(--shadow-note-drag); } }
 .ctr-notes-root .sticky-note.pinned::before { content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
       width: 44px; height: 3.5px; border-radius: 0 0 4px 4px; background: var(--n-dot); z-index: 2; }
-.ctr-notes-root .note-header { height: 36px; padding: 0 8px 0 12px;
+.ctr-notes-root .note-header { flex: none; height: 36px; padding: 0 8px 0 12px;
       display: flex; align-items: center; justify-content: space-between;
       background: color-mix(in srgb, var(--n-bar) 56%, transparent);
       border-bottom: 1px solid color-mix(in srgb, var(--n-border) 70%, transparent);
@@ -264,10 +264,10 @@ window.__ModuleLoader__.load({
 .ctr-notes-root[data-theme="dark"] .note-btn:hover { background: rgba(255, 255, 255, 0.09); }
 .ctr-notes-root .note-btn.is-pinned { color: var(--n-dot); }
 .ctr-notes-root .note-click-area { cursor: pointer;
-      position: relative;
+      position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
       transition: background-color 0.16s ease; }
 .ctr-notes-root .note-click-area:hover { background: color-mix(in srgb, var(--n-bar) 18%, transparent); }
-.ctr-notes-root .note-body { padding: 13px 15px 10px; display: flex; flex-direction: column; gap: 8px; }
+.ctr-notes-root .note-body { flex: 1 1 auto; min-height: 0; overflow: hidden; padding: 13px 15px 10px; display: flex; flex-direction: column; gap: 8px; }
 .ctr-notes-root .note-title { font-size: 14.5px; font-weight: 660; line-height: 1.4; letter-spacing: -0.01em; }
 .ctr-notes-root .note-content { font-size: 12.8px; line-height: 1.64; opacity: 0.9; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
 .ctr-notes-root .checklist { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
@@ -283,7 +283,7 @@ window.__ModuleLoader__.load({
       max-height: 98px; overflow-y: hidden; }
 .ctr-notes-root[data-theme="dark"] .code-snippet { background: rgba(0, 0, 0, 0.28); }
 .ctr-notes-root .quote-block { border-left: 2.5px solid var(--n-dot); padding: 2px 0 2px 10px; color: var(--n-sub); font-size: 12.4px; line-height: 1.6; }
-.ctr-notes-root .note-meta-row { padding: 0 15px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ctr-notes-root .note-meta-row { flex: none; padding: 0 15px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ctr-notes-root .note-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .ctr-notes-root .tag-pill { padding: 2px 7px; border-radius: 6px; background: color-mix(in srgb, var(--n-dot) 12%, transparent); color: var(--n-sub); font-size: 10.5px; font-weight: 560; }
 .ctr-notes-root .note-time { font-family: var(--font-mono); font-size: 10px; color: var(--n-sub); opacity: 0.82; white-space: nowrap; }
@@ -295,7 +295,7 @@ window.__ModuleLoader__.load({
       opacity: 0; transform: translateY(-2px);
       transition: all 0.16s ease; pointer-events: none; }
 .ctr-notes-root .note-click-area:hover .edit-pill-hint { opacity: 1; transform: translateY(0); }
-.ctr-notes-root .note-status-bar { padding: 9px 12px 11px;
+.ctr-notes-root .note-status-bar { flex: none; padding: 9px 12px 11px;
       border-top: 1px dashed color-mix(in srgb, var(--n-border) 95%, transparent);
       background: color-mix(in srgb, var(--n-bar) 26%, transparent); }
 .ctr-notes-root .status-switch { position: relative; display: grid; grid-template-columns: 1fr 1fr; align-items: center;

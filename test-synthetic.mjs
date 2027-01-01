@@ -3417,6 +3417,26 @@ await test('notes: editor switches between rendered reading and raw Markdown edi
   assert.equal(purgeCancelled, 1, 'purge confirmation may still close by clicking outside');
 });
 
+await test('notes: every board card uses the same 280px square size with a full-height body', async () => {
+  const css = fs.readFileSync(new URL('./frontend/client.notes.styles.js', import.meta.url), 'utf8');
+  const cardRule = /\.ctr-notes-root \.sticky-note \{[^}]*\}/.exec(css);
+  assert.ok(cardRule, 'the base sticky-note rule must exist');
+  assert.match(cardRule[0], /width:\s*280px/);
+  assert.match(cardRule[0], /height:\s*280px/, 'all notes must share the yellow note-card height');
+  const clickRule = /\.ctr-notes-root \.note-click-area \{[^}]*\}/.exec(css);
+  assert.ok(clickRule, 'the clickable card area rule must exist');
+  assert.match(clickRule[0], /flex:\s*1 1 auto/);
+  assert.match(clickRule[0], /display:\s*flex/);
+  assert.match(clickRule[0], /overflow:\s*hidden/);
+  const bodyRule = /\.ctr-notes-root \.note-body \{[^}]*\}/.exec(css);
+  assert.ok(bodyRule, 'the note body rule must exist');
+  assert.match(bodyRule[0], /flex:\s*1 1 auto/);
+  assert.match(bodyRule[0], /min-height:\s*0/);
+  assert.match(bodyRule[0], /overflow:\s*hidden/);
+  assert.match(css, /\.ctr-notes-root \.note-meta-row \{[^}]*flex:\s*none/);
+  assert.match(css, /\.ctr-notes-root \.note-status-bar \{[^}]*flex:\s*none/);
+});
+
 await test('notes: selection is per-session, bounded to five, and forced into runtime context', async () => {
   const b = notesBench();
   await b.readyServices();
