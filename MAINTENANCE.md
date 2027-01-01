@@ -9,12 +9,12 @@
 | 项目 | 值 |
 | --- | --- |
 | npm 包名 | `@local/dsh-context-trimmer`（仅供本地 `link:`，未发布 npm） |
-| 版本 | `2.6.1` |
-| Host 构建号 | `b30-dsh-030`（`index.js` 的 `HOST_BUILD`） |
-| 实测 DSH | `0.3.0-rc.1` |
+| 版本 | `2.11.1` |
+| Host 构建号 | `b32-summary-030`（`index.js` 的 `HOST_BUILD`） |
+| 实测 DSH | `0.3.0-rc.4` |
 | `engines.dsh` | `>=0.3.0-rc.1` |
 | 仓库 | https://github.com/kokodayyyo/dsh-context-trimmer，分支 `main` |
-| 测试 | 合成 `88/88`，真实模块 `12/12` |
+| 测试 | 合成 `102/102`，真实模块 `13/13` |
 
 改代码后至少检查：`package.json` 的 `version`、`index.js` 的 `HOST_BUILD`（只在 Host 行为/输出有变化时上调）、`README.md` 里的版本号 / 构建号 / 用例数。
 
@@ -22,25 +22,31 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `index.js` | Host：`/trim_context` 命令、轮次识别、`trim_context` / `delete_turn` / `compress_turns` 三个模型工具、三档开关、确认卡片、表面 replacement 写入 |
-| `client.js` | Web：右侧栏面板、输入框按钮、降级面板、三个开关、压缩建议输入框、确认卡片接入 |
+| `index.js` | Host 入口：`/trim_context` 命令、轮次识别、四个模型工具（`trim_context` / `delete_turn` / `compress_turns` / `write_note`）、四档三态开关（`trim` / `delete` / `compress` / `note`）、确认卡片接线、表面 replacement 写入 |
+| `notes/markdown.js` | 便签 Markdown frontmatter 读写、ID/文件名/字段校验 |
+| `notes/store.js` | 选定文件夹的便签库、监听/缓存、原子写、垃圾桶/恢复/彻底删除、`write_note` 计划/提交 |
+| `notes/selection.js` | 会话 `set_notes` 命令解析、`sessionProjections` 定义、fallback 完整日志增量扫描 |
+| `notes/host.js` | 可选服务接线：会话投影、`systemPrompt.context`、`connection.fetch.register` HTTP API；供 `index.js` 调用的 facade |
+| `frontend/client.js` | Web 入口：右侧栏面板、输入框按钮、降级面板、三档开关、压缩建议输入框、确认卡片接入；`deps` 声明并加载 notes chunk |
+| `frontend/client.notes*.js` | Web 便签模块族（均为包内 chunk）：`client.notes.js` 只做接线；`styles` 为作用域化 CSS；`shared` 为 API/纯函数；`ui` 为图标/标签/状态胶囊；`data` 为 `useNotesWorkspace` 状态与保存队列；`cards`/`modals`/`page`/`inject` 分别负责卡片、模态弹窗、页面装配与会话注入区。新增/删除 chunk 时必须同步入口的 `deps`、各 chunk 的 `deps` 以及 `test-synthetic.mjs` 的 loader 断言 |
 | `cordis.patch.yml` | 把插件插入 DSH 插件树；必须位于仓库根目录 |
-| `package.json` | bundle/client 声明、exports、`files`、版本与 `engines.dsh` |
-| `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量测试；自带恢复规则复刻 |
-| `test-real.mjs` | 用本机真实 DSH 模块加载插件并校验真实撤销/恢复路径 |
-| `locale/zh.json`、`locale/en.json` | 插件元数据；中文名目前在 `locale/zh.json` 的 `meta.title`（「会话上下文裁剪器」） |
+| `package.json` | bundle/client 声明、exports、`files`、版本、`engines.dsh`、运行时依赖（`js-yaml`、`zod`） |
+| `test-synthetic.mjs` | 合成会话与 surface/compaction 不变量、便签存储/选中/fork/写工具/chunk 交接测试；自带恢复规则复刻 |
+| `test-real.mjs` | 用本机真实 DSH 模块加载插件并校验真实撤销/恢复路径、真实 Session 的笔记注入与写入 |
+| `locale/zh.json`、`locale/en.json` | 插件元数据 |
 | `README.md` | 用户文档 |
 | `MAINTENANCE.md` | 本文件 |
 
-当前 DSH profile 用 `link:` 把本仓库接到 `desktop` profile（目录 `C:\Users\YJC\.dsh\profiles\desktop`）；仓库本身没有构建步骤和运行时依赖。
+当前 DSH profile 用 `link:` 把本仓库接到 `desktop` profile（目录 `C:\Users\YJC\.dsh\profiles\desktop`）；仓库本身没有构建步骤，但运行时依赖 `js-yaml` / `zod` 已声明在 `package.json` 并由 `package-lock.json` 锁定（发布/安装时需确保依赖已安装）。前端拆到独立 `frontend/`，便签 Host 在 `notes/`，不要把它们重新塞回 `index.js` / `frontend/client.js`。
 
 ## 2. 本地加载与改动生效
 
 1. 修改源文件后先做语法检查和两套测试（见下一节）。
 2. **改 Host**（`index.js`、`package.json`、`cordis.patch.yml` 等）：在 DSH 中重启进程；Host 只在启动时加载。
-3. **只改 Client**（`client.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。
-4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b30-dsh-030`）。
-5. 开关状态存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。
+3. **只改 Client**（`frontend/client.js` / `frontend/client.notes.js`）：刷新页面通常即可；如果仍看到旧面板/旧按钮，重启 DSH。`frontend/client.js` 是唯一 `./client` 入口，`frontend/client.notes.js` 必须留在同目录并保持 chunk 名字 `client.notes.js`（DSH 只从入口所在目录提供 `client.<name>.js`）。
+4. 用 `/trim_context {"action":"build"}` 或面板头部徽章确认加载到的是预期的 Host 构建号（当前应为 `全量 · b32-summary-030`）。
+5. 开关状态（含模型写便签）存在会话自己的 `command/run` 里；新开、fork 的会话不会继承父会话授权。调试「模型工具不可见」时，确认看的是同一个会话且开关不是「关」。**便签选中集合相反**：它按会话从完整日志（含 fork 继承前缀）读取，fork 会继承；改 `notes/selection.js` 时不要把这两套语义混在一起。
+6. 便签文件夹路径存 `$DSH_HOME/data/dsh-context-trimmer/state.json`；测试或本地隔离必须把 `DSH_HOME` 指向临时目录，别让自动化测试读写用户的真实便签。
 
 > Windows 上编辑含中文的 Markdown/源码时请保持 UTF-8。不要用 PowerShell 文本重定向（`>`、`Out-File` 等）做中文内容的往返覆盖，本机曾因此把 README 写成乱码。
 
@@ -50,7 +56,12 @@
 
 ```powershell
 node --check index.js
-node --check client.js
+node --check notes/markdown.js
+node --check notes/store.js
+node --check notes/selection.js
+node --check notes/host.js
+node --check frontend/client.js
+node --check frontend/client.notes.js
 node test-synthetic.mjs
 ```
 
@@ -62,7 +73,7 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 & 'D:\DSH\DeepSeek Harness.exe' .\test-real.mjs
 ```
 
-当前期望输出为 `88/88 passed` 与 `12/12 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。
+当前期望输出为 `102/102 passed` 与 `13/13 passed`。`npm test` 只会用普通 `node` 跑两条命令；`test-real.mjs` 找不到本机 DSH 模块时会打印 `SKIP` 并退出 0，**不能把 `npm test` 全绿当成真实模块测试已通过**。便签测试会自行创建临时 `DSH_HOME`/文件夹，不接触用户数据。
 
 可选：`TRIMMER_LOG=<session.v4.jsonl.zstd> npm test` 可额外回放一份真实会话并执行一次修剪。
 
@@ -77,6 +88,13 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 3. 打开一个模型工具的「需确认」，让模型提出一次操作，确认输入区出现卡片；点取消不写入，再测确认写入。
 4. 「压缩建议…」输入 `x-y` 后发送，模型收到普通用户消息并回复摘要建议；这个按钮本身不应写会话。
 5. 做真实写入后，列表行状态和后续轮次号正常，日志里出现本插件的 `trimmer.mode`（`trim` / `remove` / `compress`）。
+6. **便签视觉基线**：左侧栏「便签」入口打开「拾贴 Memoir」独立页面，应看到暖色点阵画布、悬浮玻璃顶栏（品牌、便签板/垃圾桶、全局搜索、文件夹、已完成计数、主题切换、新建）、280px × 280px 的莫兰迪色便签卡（顶部 6 色圆点、展开/置顶/删除、底部待办↔已完成滑动胶囊）、右侧已完成「归档侧栏」；无论正文是一行还是多行，便签卡必须保持同样大小，状态栏贴底，内容在卡片内截断。便签**不能拖动**，位置/角度不保存，但保留参考稿的卡片外观。与 `UI/便签参设计参考.html` 对照；`frontend/client.notes.js` 内嵌并作用域隔离了参考稿 CSS（`.ctr-notes-root`），不要漏掉或让全局样式泄漏到 DSH。
+7. **文件夹与存储**：首次打开自动弹出文件夹设置（主题化纸感弹窗，非浏览器原生 prompt）；未指定时不能新建/编辑。选择一个临时文件夹后可新建便签（默认待办、空标题进入居中编辑器），文件确实以 `.md` 落在该文件夹；空标题文件为 `note--<id>.md`，首次保存有效标题后应改名为 `标题--<id>.md`，已命名便签后续改标题不改名；目标文件已存在时应拒绝且不覆盖。未管理的 `.md` 不受影响。
+8. **编辑与同步**：点击便签卡打开居中主题色弹窗；右上角「阅读 / 编辑」可切换：阅读模式用共享 `MarkdownText` 渲染 Markdown（不显示 `##`/`**` 等标记、无标题/正文/标签编辑控件），编辑模式显示原始 Markdown 并保持自动保存（约 420ms 防抖）与底部「改动实时保存」。新建空便签默认编辑，已有内容默认阅读。点击弹窗外部不关闭编辑弹窗，右上角关闭按钮/底部「完成并关闭」/ESC 仍可关闭；文件夹设置与彻底删除确认仍可点外部关闭。顶栏 6 色色点、置顶、卡片内清单勾选、底部状态开关（点击任意位置或左右拖动）都要验证；置顶后待办便签应立即排到便签板最前，已完成便签应进入归档侧栏「置顶」分组，取消置顶后回到原时间顺序；状态变化应弹 Toast，点「撤销」能回到原栏。
+9. **归档、搜索与主题**：把便签切到已完成后自动进入右侧归档侧栏（侧栏关闭时会自动展开），可按完成日分组、独立搜索高亮、切换最新/最早排序、在紧凑滑块转回待办；全局搜索聚焦/输入应出现下拉，覆盖待办与已完成、结果带【待办】/【已完成】标签且可直接「标为完成/转为待办」或点开编辑；⌘/Ctrl+K、Esc、Alt+N 快捷键可用。切到暗夜模式应保留纸感层次；窄容器下顶栏换行、归档栏自动收起。
+10. **垃圾桶**：卡片「删除」或弹窗「删除」只移入垃圾桶并保留 `.md`， Toast「撤销」可恢复；顶栏「垃圾桶」视图以同款卡片展示并带「恢复 / 彻底删除」；「彻底删除」先弹主题化二次确认，确认后对应 `.md` 才消失；未管理的 `.md` 不受影响。
+11. **便签注入**：会话右侧栏「便签注入」选 1–5 个便签，`N/5` 正确，刷新/下一次模型请求后仍然选中；搜索框默认下方不显示便签，聚焦/输入后才出现下拉框：空查询显示最近更新的 10 个，输入关键词后按标题、标签、正文收窄并优先显示更准确的匹配，每项有标题、摘要和「一次注入 / 持久注入」两个按钮（一次注入为蓝色、持久注入为绿色，高度约 30px），已选/垃圾桶便签不出现。**一次注入**应在输入框出现可移除的引用芯片，芯片默认直接显示关闭 × 而不是只在悬停时出现（不发送、不增加 `N/5`，已有草稿保留），发送后展开为包含标题与完整正文的 Markdown 引用块；**持久注入**选中后下拉关闭并清空查询，走原运行时注入逻辑。输入框正在提交/被阻塞时应给出失败提示而不丢草稿。第 6 个无法持久添加；`模型便签` 按钮按 `关 → 需确认 → 直接 → 关` 循环；`write_note` 在需确认档弹「确认写便签」卡片、取消不写、确认写文件。fork 当前会话后，子会话应继承注入选中，但模型写便签开关从关开始。垃圾桶中的已选便签不参与注入；恢复后若仍在当前会话选中集合中则恢复注入。
+12. **自动验收补充**：仓库内 `test-synthetic.mjs` / `test-real.mjs` 之外，可在临时目录用真实 Chromium（Playwright headless）加载 `frontend/client.notes.js` 与真实 `NotesStore` 做页面截图/交互冒烟；至少覆盖亮/暗色、便签板、编辑弹窗、垃圾桶、文件夹弹窗、全局搜索、归档栏、指针点击/拖动状态开关。`node --check` 之外，重新嵌入/修改参考 CSS 后要确认真实浏览器无 pageerror 且截图层级与参考稿一致。
 
 演示时尽量不要在真实会话里使用「直接」档；`ask` 档足以覆盖确认卡片路径。
 
@@ -92,13 +110,19 @@ $env:DSH_MODULES = 'D:\DSH\resources\app.asar\dsh\node_modules'
 - **模型保留窗口只看表面轮次标签**：`lastTurnLabel` 不能混入 `openTurnNumber`（agent loop 的计数可以远大于表面轮次号；混用会让最近 2 轮保护失效，已有回归测试覆盖）。
 - **压缩规则**：`from`、`to` 是轮次标签端点；检查点正文 = 代码生成的范围前缀 + 模型/用户摘要；摘要必须非空、≤ 4000 字且最终替换内容严格短于原文。模型写入时 `summary.trimmer` 记录 `labelEnd`、`endUserSeq` 等字段，后续轮次标签保持不变。
 - **0.3 API 差异**：`Session` 从 `dsh-session-store` 取得，测试用 `Session.fromData(...)`；真实注册测试还会断言工具 schema 能通过 `assertSupportedJsonSchema` / `projectToolSchema`。
-- **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文。
+- **面板、模型、`list_json` 共用一套行数据**：改了行字段要同时改 `describeTurns`、客户端渲染和测试。`list_json` 故意不含对话正文；压缩行只携带结构性 `checkpointSeq`，完整摘要按需通过只读的 `compressed_summary` action 读取。
+- **便签阅读模式**：`client.notes.modals.js` 从 `@deepseek-ai/dsh-client-ui-primitives/client` 取 `MarkdownText` / `MarkdownDelegateProvider`，该外部依赖必须在 `package.json` 的 `dsh.client.external` 声明；渲染时传 `omitHtml: true` 并通过代理打开外部链接。导入失败时回退为纯文本 `<pre>`，不能改用 `innerHTML` 渲染便签。
+- **压缩摘要展开**：当前窗口内的检查点直接使用本地事件正文；窗口外旧行按 `checkpointSeq` 向 Host 读取并缓存。展开不改变模型上下文，不提供修剪/删除/再次压缩；检查点校验必须依据 `source.kind` 与结构化 `trimmer.mode === 'compress'`，不能靠正文前缀判断。
 - **「压缩建议…」只发普通用户消息**：通过 Client 会话服务 `session.prompt([...], 'queue')` 发给模型，不会直接写压缩事务。旧的手选起止轮次 + 手填摘要面板流程已移除；手动写入仍可用 `/trim_context` 命令。
 - **`strip_injected` 是面板专属**：模型工具不暴露它；持久注入清除前需要确认。
+- **便签 Markdown 是唯一内容事实源**：不要新增便签 JSON 数据库；全局 `state.json` 只保存文件夹等设置。软删除/恢复只改 frontmatter 的 `trashed`/`trashedAt`，彻底删除才 `unlink` 对应 `.md`；只处理带 `dsh_note: 1` 的受管文件。
+- **便签选中按会话独立、fork 继承**：选中通过 `set_notes` 写入 `command/run`，projection/fallback 读取完整日志（包含继承前缀）；模型写便签开关用 `ownEvents()`，不继承。写工具只有新建/更新，没有删除/恢复/彻底删除动作，也不能修改选中或文件夹。
+- **便签运行时上下文必须同步**：`systemPrompt.context` 的 `text` 只能读内存缓存；文件 IO 走异步串行队列与 watcher/refresh。使用 `required: true` + `interpolate: false`，避免便签里的 `{{…}}` 被当作提示词变量。
+- **便签前端模块化 chunk 族**：修剪器入口 `frontend/client.js` 只 `require('./client.notes.js')` 并挂 `registerNotesUi` / `NotesInjectSection`；便签根 chunk `frontend/client.notes.js` 只保留依赖表、`NotesIcon` 与 slot 注册。样式在 `client.notes.styles.js`（不要重新把 CSS 塞回逻辑文件或恢复运行时 scoping 解析器）；状态/IO 在 `client.notes.data.js`；渲染在 `cards/modals/page/inject`；公共纯函数在 `shared`、共享控件在 `ui`。所有 chunk 必须以 `client.notes.<name>.js` 命名、同目录放置、注册 `chunk:'client.notes.<name>.js'` 并在 `deps` 中声明直接依赖；DSH 只允许 `./client.<name>.js` 形式的包内依赖。
 
 ## 5. 更新插件版本
 
-1. 按改动范围定版本号（当前是 `2.6.1`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
+1. 按改动范围定版本号（当前是 `2.11.1`；功能加 `minor`，修复加 `patch`，破坏性变更加 `major`）。
 2. 改 `package.json` 的 `version`。
 3. 如果改了 Host 行为、命令输出或客户端依赖的字段，上调 `index.js` 的 `HOST_BUILD`，并同步更新 `README.md` 的版本、构建号和排查表里的 build 示例。
 4. 更新 README 中受影响的按钮说明、测试用例数、限制清单；不要留下旧按钮旧行为。
