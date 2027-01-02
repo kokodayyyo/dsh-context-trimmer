@@ -152,7 +152,9 @@ window.__ModuleLoader__.load({
                   title: '编辑模式：显示 Markdown 原始标记', onClick: () => setMode('edit'),
                 }, '编辑'),
               ),
-              h('button', { type: 'button', className: 'icon-btn', id: 'modalPinBtn', title: draft.pinned ? '取消置顶' : '置顶', style: { width: 30, height: 30, color: draft.pinned ? 'var(--n-dot)' : undefined }, onClick: onPin }, h(Icon, { name: 'pin', size: 14.5 })),
+              draft.status === 'completed'
+                ? null
+                : h('button', { type: 'button', className: 'icon-btn', id: 'modalPinBtn', title: draft.pinned ? '取消置顶' : '置顶', style: { width: 30, height: 30, color: draft.pinned ? 'var(--n-dot)' : undefined }, onClick: onPin }, h(Icon, { name: 'pin', size: 14.5 })),
               h('button', { type: 'button', className: 'icon-btn', id: 'modalCloseBtn', title: '关闭弹窗 (ESC)', 'aria-label': '关闭便签弹窗', style: { width: 30, height: 30 }, onClick: onClose }, h(Icon, { name: 'x', size: 16 })),
             ),
           ),

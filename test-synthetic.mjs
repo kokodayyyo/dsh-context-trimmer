@@ -3342,6 +3342,7 @@ await test('notes: editor switches between rendered reading and raw Markdown edi
   assert.equal(byProp(nodes, 'id', 'modalTypeTabs'), undefined, 'read mode does not switch note types');
   assert.equal(byProp(nodes, 'id', 'modalTagInput'), undefined, 'read mode has no tag editor');
   assert.equal(nodes.some((node) => node.args[1] && node.args[1]['data-rm-tag'] !== undefined), false);
+  assert.ok(byProp(nodes, 'id', 'modalPinBtn'), 'a todo note keeps its pin control');
   let mode = modeButtons(nodes);
   assert.equal(mode.length, 2);
   assert.equal(reactNodeText(mode[0]), '阅读');
@@ -3386,6 +3387,14 @@ await test('notes: editor switches between rendered reading and raw Markdown edi
   const checklistText = nodes.map(reactNodeText).join('|');
   assert.match(checklistText, /完成/);
   assert.match(checklistText, /待办/);
+
+  // Completed notes live in the archive and no longer expose pinning.
+  React.__resetHooks();
+  nodes = render({
+    ...props,
+    draft: { ...draft, id: 'n-completed', status: 'completed', completed: '2027-01-01T10:00:00.000Z', pinned: true },
+  });
+  assert.equal(byProp(nodes, 'id', 'modalPinBtn'), undefined, 'completed notes must not show a pin control');
 
   // The shared Markdown renderer is actually selected when available.
   const readTree = collectReactNodes([modals.ReadMarkdown({ text: draft.body, variant: 'body' })]);
@@ -3435,6 +3444,8 @@ await test('notes: every board card uses the same 280px square size with a full-
   assert.match(bodyRule[0], /overflow:\s*hidden/);
   assert.match(css, /\.ctr-notes-root \.note-meta-row \{[^}]*flex:\s*none/);
   assert.match(css, /\.ctr-notes-root \.note-status-bar \{[^}]*flex:\s*none/);
+  assert.match(css, /\.ctr-notes-root \.sidebar-list \{[^}]*min-height:\s*0/);
+  assert.match(css, /\.ctr-notes-root \.sidebar-list > \* \{[^}]*flex:\s*none/);
 });
 
 await test('notes: selection is per-session, bounded to five, and forced into runtime context', async () => {
@@ -3834,6 +3845,35 @@ await test('notes: pinned notes sort before unpinned notes without changing the 
   assert.equal(helpers.comparePinnedFirst(notes[0], notes[2]), 0);
   const todo = notes.slice().sort(helpers.pinnedFirst((a, b) => new Date(b.created) - new Date(a.created)));
   assert.deepEqual(todo.map((n) => n.id), ['d', 'b', 'c', 'a'], 'pinned notes keep newest-first order among themselves');
+});
+
+await test('notes: completed archive ignores pin, follows completion time, and loads 20-row pages', async () => {
+  const plugin = await loadClientPlugin();
+  const helpers = plugin.__notes && plugin.__notes.__test;
+  assert.ok(helpers && typeof helpers.compareCompleted === 'function' && typeof helpers.archiveSlice === 'function');
+  assert.equal(helpers.ARCHIVE_PAGE_SIZE, 20);
+  const notes = [
+    { id: 'old-pin', status: 'completed', pinned: true, completed: '2027-01-01T01:00:00.000Z', created: '2026-12-01T00:00:00.000Z' },
+    { id: 'new', status: 'completed', pinned: false, completed: '2027-01-01T03:00:00.000Z', created: '2026-12-01T00:00:00.000Z' },
+    { id: 'mid', status: 'completed', pinned: true, completed: '2027-01-01T02:00:00.000Z', created: '2027-01-01T00:00:00.000Z' },
+  ];
+  assert.deepEqual(notes.slice().sort((a, b) => helpers.compareCompleted(a, b, 'desc')).map((n) => n.id), ['new', 'mid', 'old-pin'],
+    'a pinned completed note is not promoted');
+  assert.deepEqual(notes.slice().sort((a, b) => helpers.compareCompleted(a, b, 'asc')).map((n) => n.id), ['old-pin', 'mid', 'new']);
+
+  const all = Array.from({ length: 45 }, (_, index) => ({ id: `n-${index}` }));
+  const first = helpers.archiveSlice(all, 20);
+  assert.equal(first.loaded, 20);
+  assert.equal(first.total, 45);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextLimit, 40);
+  const second = helpers.archiveSlice(all, first.nextLimit);
+  assert.equal(second.loaded, 40);
+  assert.equal(second.hasMore, true);
+  const last = helpers.archiveSlice(all, second.nextLimit);
+  assert.equal(last.loaded, 45);
+  assert.equal(last.hasMore, false);
+  assert.equal(helpers.archiveSlice(all, 5, 10).nextLimit, 15);
 });
 
 try {

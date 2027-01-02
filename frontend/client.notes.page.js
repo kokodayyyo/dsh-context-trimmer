@@ -21,6 +21,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const {
       timeMs, plainText, noteTags, statusLabel, getDayGroupLabel, basename, comparePinnedFirst, pinnedFirst,
+      ARCHIVE_PAGE_SIZE, compareCompleted, archiveSlice,
       formatClock, formatShortTime,
     } = require('./client.notes.shared.js');
     const { Icon, StatusSwitch, statusTag, highlightText } = require('./client.notes.ui.js');
@@ -45,6 +46,7 @@ window.__ModuleLoader__.load({
         createNewNote, moveToTrash, restoreFromTrash, applyStatus, changeColor, togglePin, toggleCardCheck,
         rootRef, rootWidth,
       } = workspace;
+      const [archiveLimit, setArchiveLimit] = React.useState(ARCHIVE_PAGE_SIZE);
 
   /* ------------------------------------------------------------ derived UI */
         const displayNotes = notes.map((note) => (draft && draft.id === note.id ? { ...note, ...draft } : note));
@@ -59,28 +61,24 @@ window.__ModuleLoader__.load({
         const searchMatches = displayNotes.filter((n) => !n.trashed)
           .sort((a, b) => {
             if (a.status !== b.status) return a.status === 'todo' ? -1 : 1;
-            return comparePinnedFirst(a, b) || timeMs(b.completed || b.created) - timeMs(a.completed || a.created);
+            const time = timeMs(b.completed || b.created) - timeMs(a.completed || a.created);
+            // Pinning is a board-only behavior: completed search hits stay time-ordered.
+            return a.status === 'todo' ? (comparePinnedFirst(a, b) || time) : time;
           })
           .filter((n) => !sq || `${statusLabel(n.status)} ${n.title || ''} ${plainText(n)} ${noteTags(n).map((t) => '#' + t).join(' ')}`.toLowerCase().includes(sq));
         const searchTodoCount = searchMatches.filter((n) => n.status === 'todo').length;
         const searchDoneCount = searchMatches.length - searchTodoCount;
   
         const sidebarQ = sidebarQuery.trim().toLowerCase();
-        const sortedCompleted = completedAll.slice().sort(pinnedFirst((a, b) => {
-          const diff = timeMs(a.completed || a.created) - timeMs(b.completed || b.created);
-          return sidebarSort === 'desc' ? -diff : diff;
-        }));
+        const sortedCompleted = completedAll.slice().sort((a, b) => compareCompleted(a, b, sidebarSort));
         const sidebarFiltered = sidebarQ
           ? sortedCompleted.filter((n) => `${n.title || ''} ${plainText(n)} ${noteTags(n).map((t) => '#' + t).join(' ')}`.toLowerCase().includes(sidebarQ))
           : sortedCompleted;
+        const archivePage = archiveSlice(sidebarFiltered, archiveLimit);
+        const sidebarVisible = archivePage.visible;
         const sidebarGroups = [];
-        const pinnedCompleted = sidebarFiltered.filter((note) => note.pinned === true);
-        if (pinnedCompleted.length > 0) {
-          sidebarGroups.push({ key: 'g-pinned', label: '置顶' });
-          for (const note of pinnedCompleted) sidebarGroups.push({ key: note.id, note });
-        }
         let lastGroup = '';
-        for (const note of sidebarFiltered.filter((note) => note.pinned !== true)) {
+        for (const note of sidebarVisible) {
           const group = getDayGroupLabel(note.completed || note.created);
           if (group !== lastGroup) { sidebarGroups.push({ key: 'g-' + group + '-' + sidebarGroups.length, label: group }); lastGroup = group; }
           sidebarGroups.push({ key: note.id, note });
@@ -222,7 +220,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'popup-badge' }, String(completedAll.length)),
               ),
               h('div', { className: 'sidebar-head-actions' },
-                h('button', { type: 'button', className: 'sort-btn', id: 'sidebarSortBtn', title: '切换完成时间排序', onClick: toggleSidebarSort }, h('span', null, sidebarSort === 'desc' ? '最新优先 ↓' : '最早优先 ↑')),
+                h('button', { type: 'button', className: 'sort-btn', id: 'sidebarSortBtn', title: '切换完成时间排序', onClick: () => { setArchiveLimit(ARCHIVE_PAGE_SIZE); toggleSidebarSort(); } }, h('span', null, sidebarSort === 'desc' ? '最新优先 ↓' : '最早优先 ↑')),
                 h('button', { type: 'button', className: 'icon-btn', style: { width: 28, height: 28 }, id: 'sidebarCloseBtn', title: '收起', 'aria-label': '收起已完成侧栏', onClick: closeSidebar }, h(Icon, { name: 'x', size: 14 })),
               ),
             ),
@@ -231,9 +229,9 @@ window.__ModuleLoader__.load({
                 h(Icon, { name: 'search', size: 13.5 }),
                 h('input', {
                   ref: sidebarInputRef, id: 'sidebarSearchInput', type: 'text', value: sidebarQuery, placeholder: '仅搜索已完成侧栏…', autoComplete: 'off', 'aria-label': '仅搜索已完成侧栏',
-                  onChange: (event) => setSidebarQuery(event && event.target ? event.target.value : ''),
+                  onChange: (event) => { setArchiveLimit(ARCHIVE_PAGE_SIZE); setSidebarQuery(event && event.target ? event.target.value : ''); },
                 }),
-                h('button', { type: 'button', id: 'sidebarSearchClear', className: 'clear-btn' + (sidebarQuery ? ' show' : ''), title: '清空', 'aria-label': '清空已完成侧栏搜索', onClick: clearSidebarSearch }, h(Icon, { name: 'x', size: 10.5, style: { strokeWidth: 2.5 } })),
+                h('button', { type: 'button', id: 'sidebarSearchClear', className: 'clear-btn' + (sidebarQuery ? ' show' : ''), title: '清空', 'aria-label': '清空已完成侧栏搜索', onClick: () => { setArchiveLimit(ARCHIVE_PAGE_SIZE); clearSidebarSearch(); } }, h(Icon, { name: 'x', size: 10.5, style: { strokeWidth: 2.5 } })),
               ),
               h('div', { className: 'sidebar-search-meta' },
                 h('span', { className: 'scope-chip' }, '● 仅搜已完成（点击卡片可编辑）'),
@@ -266,6 +264,13 @@ window.__ModuleLoader__.load({
                         ),
                       );
                     }),
+              archivePage.hasMore
+                ? h('button', {
+                    type: 'button', className: 'sidebar-load-more', id: 'sidebarLoadMore',
+                    title: '加载更多已完成便签',
+                    onClick: () => setArchiveLimit(archivePage.nextLimit),
+                  }, `加载更多（已显示 ${archivePage.loaded} / ${archivePage.total}）`)
+                : null,
             ),
           );
         }

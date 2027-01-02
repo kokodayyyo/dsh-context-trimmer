@@ -182,6 +182,23 @@ function plainText(note) {
     function pinnedFirst(compare) {
       return (a, b) => comparePinnedFirst(a, b) || (typeof compare === 'function' ? compare(a, b) : 0);
     }
+
+    const ARCHIVE_PAGE_SIZE = 20;
+
+    /** Completed archive ordering is strictly by completion time; pinned is a board-only concept. */
+    function compareCompleted(a, b, sort = 'desc') {
+      const diff = timeMs((a && (a.completed || a.created)) || '') - timeMs((b && (b.completed || b.created)) || '');
+      return sort === 'asc' ? diff : -diff;
+    }
+
+    /** Slice one page of the completed archive and report the next page limit. */
+    function archiveSlice(items, limit, pageSize = ARCHIVE_PAGE_SIZE) {
+      const list = Array.isArray(items) ? items : [];
+      const step = Number.isSafeInteger(pageSize) && pageSize > 0 ? pageSize : ARCHIVE_PAGE_SIZE;
+      const requested = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : step;
+      const visible = list.slice(0, requested);
+      return { visible, loaded: visible.length, total: list.length, hasMore: visible.length < list.length, nextLimit: requested + step };
+    }
     function statusLabel(status) { return status === 'completed' ? '已完成' : '待办'; }
 
     return {
@@ -191,6 +208,7 @@ function plainText(note) {
       noteTags, parseTasks, serializeTasks, parseCodeBody, composeCodeBody,
       parseTagsText, parseChecklistItems, checklistToMarkdown, previewPlain, plainText, statusLabel,
       comparePinnedFirst, pinnedFirst,
+      ARCHIVE_PAGE_SIZE, compareCompleted, archiveSlice,
     };
   },
 });

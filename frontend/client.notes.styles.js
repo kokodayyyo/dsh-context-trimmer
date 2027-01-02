@@ -345,7 +345,8 @@ window.__ModuleLoader__.load({
 .ctr-notes-root .sidebar-search-box input { flex: 1; font-size: 12.2px; color: var(--text-primary); min-width: 0; }
 .ctr-notes-root .sidebar-search-meta { display: flex; align-items: center; justify-content: space-between; font-size: 10.8px; color: var(--text-muted); padding: 0 2px; }
 .ctr-notes-root .scope-chip { font-weight: 580; color: var(--status-done-text); }
-.ctr-notes-root .sidebar-list { flex: 1; overflow-y: auto; padding: 10px 13px 16px; display: flex; flex-direction: column; gap: 10px; }
+.ctr-notes-root .sidebar-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px 13px 16px; display: flex; flex-direction: column; gap: 10px; }
+.ctr-notes-root .sidebar-list > * { flex: none; }
 .ctr-notes-root .sidebar-list::-webkit-scrollbar { width: 5px; }
 .ctr-notes-root .sidebar-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
 .ctr-notes-root .date-group-label { display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 650; color: var(--text-muted); padding: 4px 2px 0; }
@@ -367,6 +368,8 @@ window.__ModuleLoader__.load({
 .ctr-notes-root .completed-card:hover .cc-del-btn { opacity: 1; }
 .ctr-notes-root .cc-del-btn:hover { background: rgba(239, 68, 68, 0.12); color: #DC2626; }
 .ctr-notes-root .sidebar-empty { padding: 46px 18px; text-align: center; color: var(--text-muted); font-size: 12.5px; line-height: 1.65; }
+.ctr-notes-root .sidebar-load-more { align-self: stretch; height: 34px; margin-top: 2px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-solid); color: var(--text-secondary); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease; }
+.ctr-notes-root .sidebar-load-more:hover { color: var(--text-primary); border-color: var(--border-strong); background: var(--surface); }
 .ctr-notes-root .modal-backdrop { position: fixed; inset: 0; z-index: 1500;
       display: grid; place-items: center;
       padding: 20px;
