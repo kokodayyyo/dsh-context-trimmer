@@ -99,6 +99,9 @@ window.__ModuleLoader__.load({
       parseCodeBody: shared.parseCodeBody,
       comparePinnedFirst: shared.comparePinnedFirst,
       pinnedFirst: shared.pinnedFirst,
+      ARCHIVE_PAGE_SIZE: shared.ARCHIVE_PAGE_SIZE,
+      compareCompleted: shared.compareCompleted,
+      archiveSlice: shared.archiveSlice,
       },
     };
   },
